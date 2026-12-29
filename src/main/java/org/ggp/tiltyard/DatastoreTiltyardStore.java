@@ -1,0 +1,207 @@
+package org.ggp.tiltyard;
+
+import com.google.cloud.datastore.Datastore;
+import com.google.cloud.datastore.Entity;
+import com.google.cloud.datastore.Key;
+import com.google.cloud.datastore.ListValue;
+import com.google.cloud.datastore.Query;
+import com.google.cloud.datastore.QueryResults;
+import com.google.cloud.datastore.StringValue;
+import com.google.cloud.datastore.Value;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import org.ggp.cloud.datastore.DatastoreClients;
+
+/**
+ * Cloud Datastore implementation reading/writing legacy Tiltyard entity kinds in place
+ * ({@code Player}, {@code TournamentData}, {@code SchedulerConfig}).
+ */
+public final class DatastoreTiltyardStore implements TiltyardStore {
+    public static final String PLAYER_KIND = "Player";
+    public static final String TOURNAMENT_KIND = "TournamentData";
+    public static final String SCHEDULER_KIND = "SchedulerConfig";
+    public static final String SCHEDULER_KEY = "SchedulerConfig";
+
+    private final Datastore datastore;
+
+    public DatastoreTiltyardStore(Datastore datastore) {
+        this.datastore = datastore;
+    }
+
+    @Override
+    public List<PlayerRecord> listPlayers() {
+        Query<Entity> query = Query.newEntityQueryBuilder().setKind(PLAYER_KIND).build();
+        QueryResults<Entity> results = datastore.run(query);
+        List<PlayerRecord> players = new ArrayList<>();
+        while (results.hasNext()) {
+            players.add(fromPlayerEntity(results.next()));
+        }
+        players.sort(Comparator.comparing(PlayerRecord::name, String.CASE_INSENSITIVE_ORDER));
+        return players;
+    }
+
+    @Override
+    public Optional<PlayerRecord> getPlayer(String name) {
+        if (name == null || name.isBlank()) {
+            return Optional.empty();
+        }
+        Key key = datastore.newKeyFactory().setKind(PLAYER_KIND).newKey(name);
+        Entity entity = datastore.get(key);
+        return entity == null ? Optional.empty() : Optional.of(fromPlayerEntity(entity));
+    }
+
+    @Override
+    public void savePlayer(PlayerRecord p) {
+        Key key = datastore.newKeyFactory().setKind(PLAYER_KIND).newKey(p.name());
+        Entity.Builder b = Entity.newBuilder(key)
+            .set("theName", p.name())
+            .set("theURL", nullToEmpty(p.url()))
+            .set("isEnabled", p.enabled())
+            .set("isPingable", p.pingable())
+            .set("isRegisteredForTourney", p.registeredForTourney())
+            .set("gdlVersion", nullToEmpty(p.gdlVersion()))
+            .set("visibleEmail", nullToEmpty(p.visibleEmail()))
+            .set("visibleWebsite", nullToEmpty(p.visibleWebsite()))
+            .set("exponentURL", nullToEmpty(p.exponentUrl()))
+            .set("exponentVizURL", nullToEmpty(p.exponentVizUrl()))
+            .set("theCountryCode", nullToEmpty(p.countryCode()))
+            .set("infoStatus", nullToEmpty(p.infoStatus()))
+            .set("infoError", nullToEmpty(p.infoError()))
+            .set("infoFull", StringValue.newBuilder(nullToEmpty(p.infoFull())).setExcludeFromIndexes(true).build())
+            .set("nStrikes", (long) p.strikes())
+            .set("nPingStrikes", (long) p.pingStrikes())
+            .set("imageLargeURL", nullToEmpty(p.imageLargeUrl()))
+            .set("imageThumbURL", nullToEmpty(p.imageThumbUrl()))
+            .set("avatarObjectKey", nullToEmpty(p.avatarObjectKey()))
+            .set("theOwnerEmails", toStringListValue(p.ownerEmails()))
+            .set("theOwnerLocalIds", toStringListValue(p.ownerLocalIds()));
+        datastore.put(b.build());
+    }
+
+    @Override
+    public List<TournamentRecord> listTournaments() {
+        Query<Entity> query = Query.newEntityQueryBuilder().setKind(TOURNAMENT_KIND).build();
+        QueryResults<Entity> results = datastore.run(query);
+        List<TournamentRecord> list = new ArrayList<>();
+        while (results.hasNext()) {
+            list.add(fromTournamentEntity(results.next()));
+        }
+        list.sort(Comparator.comparing(TournamentRecord::tournamentKey).reversed());
+        return list;
+    }
+
+    @Override
+    public Optional<TournamentRecord> getTournament(String tournamentKey) {
+        if (tournamentKey == null || tournamentKey.isBlank()) {
+            return Optional.empty();
+        }
+        Key key = datastore.newKeyFactory().setKind(TOURNAMENT_KIND).newKey(tournamentKey);
+        Entity entity = datastore.get(key);
+        return entity == null ? Optional.empty() : Optional.of(fromTournamentEntity(entity));
+    }
+
+    @Override
+    public void saveTournament(TournamentRecord t) {
+        Key key = datastore.newKeyFactory().setKind(TOURNAMENT_KIND).newKey(t.tournamentKey());
+        Entity.Builder b = Entity.newBuilder(key)
+            .set("tournamentKey", t.tournamentKey())
+            .set("hasBegun", t.hasBegun())
+            .set("hasFinished", t.hasFinished())
+            .set("playersInvolved", toStringListValue(t.playersInvolved()))
+            .set("persistedAdminActions", toStringListValue(t.adminActions()))
+            .set("cachedDisplayData", StringValue.newBuilder(nullToEmpty(t.cachedDisplayDataJson())).setExcludeFromIndexes(true).build())
+            .set("tournamentConfigYAML", StringValue.newBuilder(nullToEmpty(t.configYaml())).setExcludeFromIndexes(true).build());
+        datastore.put(b.build());
+    }
+
+    @Override
+    public SchedulerState getSchedulerState() {
+        Key key = datastore.newKeyFactory().setKind(SCHEDULER_KIND).newKey(SCHEDULER_KEY);
+        Entity entity = datastore.get(key);
+        if (entity == null) {
+            return SchedulerState.pausedDefault();
+        }
+        boolean drained = DatastoreClients.getBooleanOrDefault(entity, "isDrained", true);
+        boolean drainedExcept = DatastoreClients.getBooleanOrDefault(entity, "isDrainedExceptTournament", false);
+        return new SchedulerState(drained, drainedExcept);
+    }
+
+    @Override
+    public void saveSchedulerState(SchedulerState state) {
+        Key key = datastore.newKeyFactory().setKind(SCHEDULER_KIND).newKey(SCHEDULER_KEY);
+        Entity entity = Entity.newBuilder(key)
+            .set("thePrimaryKey", SCHEDULER_KEY)
+            .set("isDrained", state.isDrained())
+            .set("isDrainedExceptTournament", state.isDrainedExceptTournament())
+            .build();
+        datastore.put(entity);
+    }
+
+    private static PlayerRecord fromPlayerEntity(Entity e) {
+        String name = e.getKey().getName();
+        if (name == null || name.isBlank()) {
+            name = DatastoreClients.getStringOrDefault(e, "theName", "");
+        }
+        Set<String> ownerEmails = new HashSet<>(DatastoreClients.getStringList(e, "theOwnerEmails"));
+        Set<String> ownerLocalIds = new HashSet<>(DatastoreClients.getStringList(e, "theOwnerLocalIds"));
+        return new PlayerRecord(
+            name,
+            DatastoreClients.getStringOrDefault(e, "theURL", ""),
+            DatastoreClients.getBooleanOrDefault(e, "isEnabled", false),
+            DatastoreClients.getBooleanOrDefault(e, "isPingable", true),
+            DatastoreClients.getBooleanOrDefault(e, "isRegisteredForTourney", false),
+            DatastoreClients.getStringOrDefault(e, "gdlVersion", "GDLv1"),
+            DatastoreClients.getStringOrDefault(e, "visibleEmail", ""),
+            DatastoreClients.getStringOrDefault(e, "visibleWebsite", ""),
+            DatastoreClients.getStringOrDefault(e, "exponentURL", ""),
+            DatastoreClients.getStringOrDefault(e, "exponentVizURL", ""),
+            DatastoreClients.getStringOrDefault(e, "theCountryCode", ""),
+            DatastoreClients.getStringOrDefault(e, "infoStatus", "waiting"),
+            DatastoreClients.getStringOrDefault(e, "infoError", ""),
+            DatastoreClients.getStringOrDefault(e, "infoFull", ""),
+            (int) DatastoreClients.getLongOrDefault(e, "nStrikes", 0L),
+            (int) DatastoreClients.getLongOrDefault(e, "nPingStrikes", 0L),
+            DatastoreClients.getStringOrDefault(e, "imageLargeURL", ""),
+            DatastoreClients.getStringOrDefault(e, "imageThumbURL", ""),
+            DatastoreClients.getStringOrDefault(e, "avatarObjectKey", ""),
+            Set.copyOf(ownerEmails),
+            Set.copyOf(ownerLocalIds)
+        );
+    }
+
+    private static TournamentRecord fromTournamentEntity(Entity e) {
+        String key = e.getKey().getName();
+        if (key == null || key.isBlank()) {
+            key = DatastoreClients.getStringOrDefault(e, "tournamentKey", "");
+        }
+        return new TournamentRecord(
+            key,
+            DatastoreClients.getBooleanOrDefault(e, "hasBegun", false),
+            DatastoreClients.getBooleanOrDefault(e, "hasFinished", false),
+            DatastoreClients.getStringList(e, "playersInvolved"),
+            DatastoreClients.getStringList(e, "persistedAdminActions"),
+            DatastoreClients.getStringOrDefault(e, "cachedDisplayData", "{}"),
+            DatastoreClients.getStringOrDefault(e, "tournamentConfigYAML", "")
+        );
+    }
+
+    private static ListValue toStringListValue(Iterable<String> items) {
+        List<Value<?>> values = new ArrayList<>();
+        if (items != null) {
+            for (String item : items) {
+                if (item != null && !item.isBlank()) {
+                    values.add(StringValue.of(item));
+                }
+            }
+        }
+        return ListValue.of(values);
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
+    }
+}

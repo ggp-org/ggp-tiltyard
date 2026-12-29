@@ -1,0 +1,886 @@
+package org.ggp.tiltyard;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
+import org.ggp.base.server.request.RequestBuilder;
+import org.ggp.base.util.game.Game;
+import org.ggp.base.util.gdl.factory.GdlFactory;
+import org.ggp.base.util.gdl.grammar.GdlPool;
+import org.ggp.base.util.gdl.grammar.GdlTerm;
+import org.ggp.base.util.match.Match;
+import org.ggp.base.util.statemachine.MachineState;
+import org.ggp.base.util.statemachine.Move;
+import org.ggp.base.util.statemachine.Role;
+import org.ggp.base.util.statemachine.StateMachine;
+import org.ggp.base.util.statemachine.implementation.prover.ProverStateMachine;
+import org.ggp.cloud.http.SsrfSafeHttpClient;
+import org.ggp.cloud.security.CryptoTokens;
+import org.ggp.cloud.sse.SseBroadcaster;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Direct Cloud Run match runner replacing the legacy port-9125 GCE request farm.
+ * <ul>
+ *   <li>Uses {@link SsrfSafeHttpClient} for all outbound GGP bot and game repo requests.</li>
+ *   <li>Issues 256-bit {@link CryptoTokens} per-seat capability tokens for zero-login guest human play.</li>
+ *   <li>Streams state transitions in real time via {@link SseBroadcaster}.</li>
+ *   <li>Retains active matches bounded in memory with automatic completion/abort publishing to ggp-spectator.</li>
+ * </ul>
+ */
+public final class DirectMatchHost {
+    private static final Logger LOG = LoggerFactory.getLogger(DirectMatchHost.class);
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final int MAX_ACTIVE_MATCHES = 200;
+    private static final int MIN_CLOCK_SECONDS = 2;
+    private static final int MAX_START_CLOCK_SECONDS = 120;
+    private static final int MAX_PLAY_CLOCK_SECONDS = 60;
+
+    private final TiltyardConfig config;
+    private final SigningKeyProvider keyProvider;
+    private final SsrfSafeHttpClient httpClient;
+    private final SseBroadcaster sseBroadcaster;
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ConcurrentHashMap<String, ActiveMatch> activeMatches = new ConcurrentHashMap<>();
+
+    public record StartMatchRequest(
+        String gameUrl,
+        List<String> playerCodes,
+        int previewClock,
+        int startClock,
+        int playClock,
+        String tournamentName
+    ) {}
+
+    public record StartMatchResult(
+        String matchKey,
+        String matchId,
+        Map<Integer, String> humanSeatTokens,
+        ObjectNode snapshot
+    ) {}
+
+    public record MoveResult(int statusCode, String message, ObjectNode snapshot) {}
+
+    static final class ActiveMatch {
+        final String matchKey;
+        final String matchId;
+        final String gameMetaUrl;
+        final Game game;
+        final StateMachine machine;
+        final Match match;
+        final List<String> roleNames;
+        final List<String> playerNames;
+        final List<String> playerUrls; // null for human or random
+        final List<Boolean> isHuman;
+        final List<Boolean> isRandom;
+        final Map<Integer, String> seatTokens; // secret 256-bit capability tokens
+        final String spectatorAuthToken; // stable per-match token required by matches.ggp.org updates
+        final Object publishLock = new Object();
+        final String[] pendingMoves;
+        final String[] pendingErrors;
+        final Instant createdAt;
+        boolean started;
+        boolean aborted;
+        boolean advancing;
+        volatile String spectatorMatchKey = "";
+        volatile boolean finalPublished = false;
+        volatile String lastPublishedError = "";
+
+        ActiveMatch(
+            String matchKey,
+            String matchId,
+            String gameMetaUrl,
+            Game game,
+            StateMachine machine,
+            Match match,
+            List<String> roleNames,
+            List<String> playerNames,
+            List<String> playerUrls,
+            List<Boolean> isHuman,
+            List<Boolean> isRandom,
+            Map<Integer, String> seatTokens
+        ) {
+            this.matchKey = matchKey;
+            this.matchId = matchId;
+            this.gameMetaUrl = gameMetaUrl;
+            this.game = game;
+            this.machine = machine;
+            this.match = match;
+            this.roleNames = roleNames;
+            this.playerNames = playerNames;
+            this.playerUrls = playerUrls;
+            this.isHuman = isHuman;
+            this.isRandom = isRandom;
+            this.seatTokens = seatTokens;
+            this.spectatorAuthToken = CryptoTokens.generateToken(16);
+            this.pendingMoves = new String[roleNames.size()];
+            this.pendingErrors = new String[roleNames.size()];
+            this.createdAt = Instant.now();
+        }
+
+        boolean hasComputerPlayers() {
+            for (String url : playerUrls) {
+                if (url != null && !url.isBlank()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        boolean allMovesReady() {
+            for (String m : pendingMoves) {
+                if (m == null) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        MachineState currentState() {
+            return machine.getMachineStateFromSentenceList(match.getMostRecentState());
+        }
+    }
+
+    public DirectMatchHost(
+        TiltyardConfig config,
+        SigningKeyProvider keyProvider,
+        SsrfSafeHttpClient httpClient,
+        SseBroadcaster sseBroadcaster
+    ) {
+        this.config = config;
+        this.keyProvider = keyProvider;
+        this.httpClient = httpClient;
+        this.sseBroadcaster = sseBroadcaster;
+    }
+
+    public StartMatchResult startMatch(StartMatchRequest req, List<PlayerRecord> registeredPlayers) throws Exception {
+        evictOldCompletedMatches();
+        if (activeMatches.size() >= MAX_ACTIVE_MATCHES) {
+            throw new IllegalStateException("Server match capacity reached; please try again shortly.");
+        }
+
+        String normalizedGameUrl = validateAndNormalizeGameUrl(req.gameUrl());
+        Game game = loadGameFromUrl(normalizedGameUrl);
+        return startMatchWithGame(req, normalizedGameUrl, game, registeredPlayers);
+    }
+
+    ActiveMatch getActiveMatchForTest(String matchKey) {
+        return activeMatches.get(matchKey);
+    }
+
+    StartMatchResult startMatchWithGame(
+        StartMatchRequest req,
+        String normalizedGameUrl,
+        Game game,
+        List<PlayerRecord> registeredPlayers
+    ) throws Exception {
+        List<Role> roles = Role.computeRoles(game.getRules());
+        if (roles.size() != req.playerCodes().size()) {
+            throw new IllegalArgumentException(
+                "Game has " + roles.size() + " roles, but " + req.playerCodes().size() + " player entries were provided."
+            );
+        }
+
+        Map<String, PlayerRecord> playersByName = new HashMap<>();
+        for (PlayerRecord p : registeredPlayers) {
+            playersByName.put(p.name(), p);
+        }
+
+        List<String> roleNames = new ArrayList<>(roles.size());
+        List<String> playerNames = new ArrayList<>(roles.size());
+        List<String> playerUrls = new ArrayList<>(roles.size());
+        List<Boolean> isHuman = new ArrayList<>(roles.size());
+        List<Boolean> isRandom = new ArrayList<>(roles.size());
+        Map<Integer, String> seatTokens = new HashMap<>();
+
+        for (int i = 0; i < roles.size(); i++) {
+            roleNames.add(roles.get(i).getName().getValue());
+            String code = req.playerCodes().get(i) == null ? "" : req.playerCodes().get(i).trim();
+            if (code.isEmpty() || code.equalsIgnoreCase("human")) {
+                playerNames.add("Human");
+                playerUrls.add(null);
+                isHuman.add(true);
+                isRandom.add(false);
+                seatTokens.put(i, CryptoTokens.generateToken());
+            } else if (code.equalsIgnoreCase("random")) {
+                playerNames.add("Random");
+                playerUrls.add(null);
+                isHuman.add(false);
+                isRandom.add(true);
+            } else if (code.startsWith("tiltyard://")) {
+                String name = code.substring("tiltyard://".length());
+                PlayerRecord p = playersByName.get(name);
+                if (p == null || p.url().isBlank()) {
+                    throw new IllegalArgumentException("Unknown or unconfigured Tiltyard player: " + name);
+                }
+                validateBotUrl(p.url());
+                playerNames.add(p.name());
+                playerUrls.add(p.url());
+                isHuman.add(false);
+                isRandom.add(false);
+            } else {
+                validateBotUrl(code);
+                playerNames.add("RemoteBot");
+                playerUrls.add(code);
+                isHuman.add(false);
+                isRandom.add(false);
+            }
+        }
+
+        int startClock = clamp(req.startClock(), MIN_CLOCK_SECONDS, MAX_START_CLOCK_SECONDS);
+        int playClock = clamp(req.playClock(), MIN_CLOCK_SECONDS, MAX_PLAY_CLOCK_SECONDS);
+        String gameSlug = extractGameSlug(normalizedGameUrl);
+        String matchId = "tiltyard." + gameSlug + "." + System.currentTimeMillis();
+        String matchKey = CryptoTokens.generateToken(16);
+
+        Match match = new Match(
+            matchId,
+            Math.max(-1, req.previewClock()),
+            startClock,
+            playClock,
+            game,
+            req.tournamentName() == null ? "tiltyard_requested" : req.tournamentName()
+        );
+        match.setPlayerNamesFromHost(playerNames);
+        match.setWhichPlayersAreHuman(isHuman);
+        keyProvider.getKeyPair().ifPresent(match::setCryptographicKeys);
+        match.enableScrambling();
+
+        StateMachine machine = new ProverStateMachine();
+        machine.initialize(game.getRules());
+        MachineState initialState = machine.getInitialState();
+        match.appendState(initialState.getContents());
+        match.appendErrors(new ArrayList<>(Collections.nCopies(roles.size(), "")));
+        if (machine.isTerminal(initialState)) {
+            match.markCompleted(machine.getGoals(initialState));
+        }
+
+        ActiveMatch active = new ActiveMatch(
+            matchKey,
+            matchId,
+            normalizedGameUrl,
+            game,
+            machine,
+            match,
+            roleNames,
+            playerNames,
+            playerUrls,
+            isHuman,
+            isRandom,
+            seatTokens
+        );
+        fillAutomaticMovesLocked(active);
+        activeMatches.put(matchKey, active);
+
+        ObjectNode snapshot;
+        synchronized (active) {
+            // Advance immediately if no human or robot moves are needed on turn 0
+            while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                advanceLocked(active);
+            }
+            snapshot = buildPublicSnapshotLocked(active);
+        }
+        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+
+        if (active.hasComputerPlayers() && !active.match.isCompleted()) {
+            executor.submit(() -> runStartAndBotLoop(active));
+        } else {
+            active.started = true;
+            publishAsync(active);
+        }
+
+        return new StartMatchResult(matchKey, matchId, Collections.unmodifiableMap(new HashMap<>(seatTokens)), snapshot);
+    }
+
+    public MoveResult submitHumanMove(String matchKey, int playerIndex, int forStep, String moveTerm, String seatToken) {
+        ActiveMatch active = activeMatches.get(matchKey);
+        if (active == null) {
+            return new MoveResult(404, "Match not found.", null);
+        }
+        ObjectNode snapshot;
+        synchronized (active) {
+            if (active.aborted || active.match.isCompleted()) {
+                return new MoveResult(409, "Match is already finished.", buildPublicSnapshotLocked(active));
+            }
+            if (playerIndex < 0 || playerIndex >= active.roleNames.size() || !active.isHuman.get(playerIndex)) {
+                return new MoveResult(400, "Seat is not a human seat.", null);
+            }
+            String expectedToken = active.seatTokens.get(playerIndex);
+            if (!CryptoTokens.matches(expectedToken, seatToken)) {
+                return new MoveResult(403, "Invalid or missing seat capability token.", null);
+            }
+            if (forStep != active.match.getMoveHistory().size()) {
+                return new MoveResult(409, "Stale step number.", buildPublicSnapshotLocked(active));
+            }
+            try {
+                Role role = active.machine.getRoles().get(playerIndex);
+                MachineState state = active.currentState();
+                Move parsed = active.machine.getMoveFromTerm(GdlFactory.createTerm(moveTerm));
+                List<Move> legal = active.machine.getLegalMoves(state, role);
+                if (!legal.contains(parsed)) {
+                    return new MoveResult(400, "Illegal move for current state.", buildPublicSnapshotLocked(active));
+                }
+                active.pendingMoves[playerIndex] = parsed.toString();
+                active.pendingErrors[playerIndex] = "";
+            } catch (Exception e) {
+                return new MoveResult(400, "Could not parse move.", buildPublicSnapshotLocked(active));
+            }
+
+            while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                advanceLocked(active);
+            }
+            snapshot = buildPublicSnapshotLocked(active);
+        }
+        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+        publishAsync(active);
+        if (active.hasComputerPlayers() && !active.match.isCompleted() && !active.aborted) {
+            executor.submit(() -> requestBotMovesIfNeeded(active));
+        }
+        return new MoveResult(200, "accepted", snapshot);
+    }
+
+    public MoveResult abortMatch(String matchKey, String seatToken, boolean isAdmin) {
+        ActiveMatch active = activeMatches.get(matchKey);
+        if (active == null) {
+            return new MoveResult(404, "Match not found.", null);
+        }
+        boolean authorized = isAdmin || active.seatTokens.values().stream()
+            .anyMatch(expected -> CryptoTokens.matches(expected, seatToken));
+        if (!authorized) {
+            return new MoveResult(403, "Valid seat token or admin claim required to abort match.", null);
+        }
+        ObjectNode snapshot;
+        synchronized (active) {
+            if (!active.match.isCompleted() && !active.aborted) {
+                active.aborted = true;
+                active.match.markAborted();
+            }
+            snapshot = buildPublicSnapshotLocked(active);
+        }
+        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+        publishAsync(active);
+        if (active.hasComputerPlayers()) {
+            executor.submit(() -> sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId)));
+        }
+        return new MoveResult(200, "aborted", snapshot);
+    }
+
+    public Optional<ObjectNode> getMatchSnapshot(String matchKey) {
+        ActiveMatch active = activeMatches.get(matchKey);
+        if (active == null) {
+            return Optional.empty();
+        }
+        synchronized (active) {
+            return Optional.of(buildPublicSnapshotLocked(active));
+        }
+    }
+
+    public ArrayNode listMatches() {
+        ArrayNode arr = MAPPER.createArrayNode();
+        for (ActiveMatch active : activeMatches.values()) {
+            synchronized (active) {
+                ObjectNode summary = MAPPER.createObjectNode();
+                summary.put("matchKey", active.matchKey);
+                summary.put("matchId", active.matchId);
+                summary.put("gameMetaURL", active.gameMetaUrl);
+                summary.put("gameName", active.game.getName() != null ? active.game.getName() : extractGameSlug(active.gameMetaUrl));
+                summary.put("step", active.match.getMoveHistory().size());
+                summary.put("isCompleted", active.match.isCompleted());
+                summary.put("isAborted", active.aborted);
+                summary.put("createdAt", active.createdAt.toString());
+                summary.put("spectatorMatchKey", active.spectatorMatchKey);
+                ArrayNode players = summary.putArray("playerNames");
+                active.playerNames.forEach(players::add);
+                arr.add(summary);
+            }
+        }
+        return arr;
+    }
+
+    public int activeMatchCount() {
+        return activeMatches.size();
+    }
+
+    private void runStartAndBotLoop(ActiveMatch active) {
+        List<Role> roles = active.machine.getRoles();
+        for (int i = 0; i < roles.size(); i++) {
+            String url = active.playerUrls.get(i);
+            if (url == null || url.isBlank()) {
+                continue;
+            }
+            String req = RequestBuilder.getStartRequest(
+                active.matchId,
+                roles.get(i),
+                active.game.getRules(),
+                active.match.getStartClock(),
+                active.match.getPlayClock(),
+                active.match.getGdlScrambler()
+            );
+            try {
+                httpClient.post(URI.create(url), "text/plain", req.getBytes(StandardCharsets.UTF_8), Map.of());
+            } catch (Exception e) {
+                LOG.warn("START request failed for match {} seat {}: {}", active.matchKey, i, e.getMessage());
+            }
+        }
+        synchronized (active) {
+            active.started = true;
+        }
+        publishAsync(active);
+        requestBotMovesIfNeeded(active);
+    }
+
+    private void requestBotMovesIfNeeded(ActiveMatch active) {
+        synchronized (active) {
+            if (active.advancing || active.aborted || active.match.isCompleted() || !active.started) {
+                return;
+            }
+            active.advancing = true;
+        }
+        try {
+            while (true) {
+                int step;
+                List<Move> lastMoves;
+                List<Integer> waitingBots = new ArrayList<>();
+                synchronized (active) {
+                    if (active.aborted || active.match.isCompleted()) {
+                        break;
+                    }
+                    step = active.match.getMoveHistory().size();
+                    for (int i = 0; i < active.playerUrls.size(); i++) {
+                        if (active.playerUrls.get(i) != null && active.pendingMoves[i] == null) {
+                            waitingBots.add(i);
+                        }
+                    }
+                    if (waitingBots.isEmpty()) {
+                        break;
+                    }
+                    lastMoves = step == 0 ? null : toMoveList(active, active.match.getMoveHistory().get(step - 1));
+                }
+
+                String playReq = RequestBuilder.getPlayRequest(active.matchId, lastMoves, active.match.getGdlScrambler());
+                for (int seat : waitingBots) {
+                    String botUrl = active.playerUrls.get(seat);
+                    String chosenMove = null;
+                    String error = "";
+                    try {
+                        SsrfSafeHttpClient.HttpResult resp = httpClient.post(
+                            URI.create(botUrl),
+                            "text/plain",
+                            playReq.getBytes(StandardCharsets.UTF_8),
+                            Map.of()
+                        );
+                        if (resp.statusCode() == 200) {
+                            String raw = resp.bodyUtf8().trim();
+                            try {
+                                String unscrambled = active.match.getGdlScrambler().unscramble(raw).toString();
+                                synchronized (active) {
+                                    Move m = active.machine.getMoveFromTerm(GdlFactory.createTerm(unscrambled));
+                                    if (active.machine.getLegalMoves(active.currentState(), active.machine.getRoles().get(seat)).contains(m)) {
+                                        chosenMove = m.toString();
+                                    } else {
+                                        error = "IL " + raw;
+                                    }
+                                }
+                            } catch (Exception parseErr) {
+                                error = "IL " + raw;
+                            }
+                        } else {
+                            error = "CE HTTP " + resp.statusCode();
+                        }
+                    } catch (Exception e) {
+                        error = "TO";
+                        LOG.warn("PLAY request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+                    }
+                    synchronized (active) {
+                        if (active.aborted || active.match.isCompleted() || step != active.match.getMoveHistory().size()) {
+                            break;
+                        }
+                        if (chosenMove == null) {
+                            try {
+                                List<Move> legal = active.machine.getLegalMoves(active.currentState(), active.machine.getRoles().get(seat));
+                                chosenMove = legal.get(ThreadLocalRandom.current().nextInt(legal.size())).toString();
+                            } catch (Exception fallbackErr) {
+                                LOG.error("Failed computing fallback move for match {} seat {}: {}", active.matchKey, seat, fallbackErr.getMessage());
+                                active.aborted = true;
+                                active.match.markAborted();
+                                break;
+                            }
+                        }
+                        active.pendingMoves[seat] = chosenMove;
+                        active.pendingErrors[seat] = error;
+                    }
+                }
+
+                ObjectNode snapshot = null;
+                boolean completed = false;
+                synchronized (active) {
+                    if (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                        while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                            advanceLocked(active);
+                        }
+                        snapshot = buildPublicSnapshotLocked(active);
+                        completed = active.match.isCompleted();
+                    } else {
+                        break;
+                    }
+                }
+                if (snapshot != null) {
+                    sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+                    publishAsync(active);
+                }
+                if (completed) {
+                    List<Move> finalMoves;
+                    synchronized (active) {
+                        int lastIdx = active.match.getMoveHistory().size() - 1;
+                        finalMoves = lastIdx >= 0 ? toMoveList(active, active.match.getMoveHistory().get(lastIdx)) : null;
+                    }
+                    sendTerminalBotMessage(active, RequestBuilder.getStopRequest(active.matchId, finalMoves, active.match.getGdlScrambler()));
+                    break;
+                }
+            }
+        } finally {
+            synchronized (active) {
+                active.advancing = false;
+            }
+        }
+    }
+
+    private void sendTerminalBotMessage(ActiveMatch active, String body) {
+        for (String url : active.playerUrls) {
+            if (url == null || url.isBlank()) {
+                continue;
+            }
+            try {
+                httpClient.post(URI.create(url), "text/plain", body.getBytes(StandardCharsets.UTF_8), Map.of());
+            } catch (Exception e) {
+                LOG.debug("Terminal bot message failed for {}: {}", active.matchKey, e.getMessage());
+            }
+        }
+    }
+
+    private void advanceLocked(ActiveMatch active) {
+        try {
+            List<Move> moves = new ArrayList<>(active.pendingMoves.length);
+            List<String> errors = new ArrayList<>(active.pendingErrors.length);
+            for (int i = 0; i < active.pendingMoves.length; i++) {
+                moves.add(active.machine.getMoveFromTerm(GdlFactory.createTerm(active.pendingMoves[i])));
+                errors.add(active.pendingErrors[i] == null ? "" : active.pendingErrors[i]);
+                active.pendingMoves[i] = null;
+                active.pendingErrors[i] = null;
+            }
+            MachineState nextState = active.machine.getNextState(active.currentState(), moves);
+            active.match.appendState(nextState.getContents());
+            active.match.appendMoves2(moves);
+            active.match.appendErrors(errors);
+            if (active.machine.isTerminal(nextState)) {
+                active.match.markCompleted(active.machine.getGoals(nextState));
+            } else {
+                fillAutomaticMovesLocked(active);
+            }
+        } catch (Exception e) {
+            LOG.error("Failed advancing match {}: {}", active.matchKey, e.getMessage(), e);
+            active.aborted = true;
+            active.match.markAborted();
+        }
+    }
+
+    private void fillAutomaticMovesLocked(ActiveMatch active) {
+        try {
+            MachineState state = active.currentState();
+            List<Role> roles = active.machine.getRoles();
+            for (int i = 0; i < roles.size(); i++) {
+                if (active.playerUrls.get(i) != null) {
+                    continue;
+                }
+                List<Move> legal = active.machine.getLegalMoves(state, roles.get(i));
+                if (legal.size() == 1) {
+                    active.pendingMoves[i] = legal.get(0).toString();
+                    active.pendingErrors[i] = "";
+                } else if (active.isRandom.get(i)) {
+                    active.pendingMoves[i] = legal.get(ThreadLocalRandom.current().nextInt(legal.size())).toString();
+                    active.pendingErrors[i] = "";
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("Could not compute automatic moves for {}: {}", active.matchKey, e.getMessage());
+        }
+    }
+
+    private List<Move> toMoveList(ActiveMatch active, List<GdlTerm> terms) {
+        List<Move> moves = new ArrayList<>(terms.size());
+        for (GdlTerm term : terms) {
+            try {
+                moves.add(active.machine.getMoveFromTerm(term));
+            } catch (Exception e) {
+                moves.add(new Move(GdlPool.getConstant("noop")));
+            }
+        }
+        return moves;
+    }
+
+    private ObjectNode buildPublicSnapshotLocked(ActiveMatch active) {
+        ObjectNode node = MAPPER.createObjectNode();
+        node.put("matchKey", active.matchKey);
+        node.put("matchId", active.matchId);
+        node.put("gameMetaURL", active.gameMetaUrl);
+        node.put("gameName", active.game.getName() != null ? active.game.getName() : extractGameSlug(active.gameMetaUrl));
+        node.put("step", active.match.getMoveHistory().size());
+        node.put("isCompleted", active.match.isCompleted());
+        node.put("isAborted", active.aborted);
+        node.put("startClock", active.match.getStartClock());
+        node.put("playClock", active.match.getPlayClock());
+        node.put("spectatorMatchKey", active.spectatorMatchKey);
+        node.put("spectatorPublished", active.finalPublished);
+        node.put("lastPublishedError", active.lastPublishedError);
+
+        ArrayNode roles = node.putArray("gameRoleNames");
+        ArrayNode names = node.putArray("playerNamesFromHost");
+        ArrayNode humans = node.putArray("isPlayerHuman");
+        ArrayNode pending = node.putArray("waitingForSeat");
+        for (int i = 0; i < active.roleNames.size(); i++) {
+            roles.add(active.roleNames.get(i));
+            names.add(active.playerNames.get(i));
+            humans.add(active.isHuman.get(i));
+            pending.add(active.pendingMoves[i] == null && !active.match.isCompleted() && !active.aborted);
+        }
+
+        // Current state string for @ggp/ui XSLT rendering
+        MachineState state = active.currentState();
+        node.put("currentState", state.toString());
+
+        if (active.match.isCompleted() && active.match.getGoalValues() != null) {
+            ArrayNode goals = node.putArray("goalValues");
+            for (Integer g : active.match.getGoalValues()) {
+                goals.add(g);
+            }
+        }
+
+        // Legal moves per human seat (never exposes seatTokens!)
+        ObjectNode legalBySeat = node.putObject("legalMoves");
+        if (!active.match.isCompleted() && !active.aborted) {
+            for (int i = 0; i < active.roleNames.size(); i++) {
+                if (active.isHuman.get(i) && active.pendingMoves[i] == null) {
+                    try {
+                        ArrayNode seatLegal = legalBySeat.putArray(String.valueOf(i));
+                        for (Move m : active.machine.getLegalMoves(state, active.machine.getRoles().get(i))) {
+                            seatLegal.add(m.toString());
+                        }
+                    } catch (Exception ignored) {
+                        legalBySeat.putArray(String.valueOf(i));
+                    }
+                }
+            }
+        }
+        return node;
+    }
+
+    private void publishAsync(ActiveMatch active) {
+        String base = config.matchesBaseUrl();
+        if (base == null || base.isBlank()) {
+            return;
+        }
+        executor.submit(() -> {
+            synchronized (active.publishLock) {
+                try {
+                    String payload;
+                    boolean payloadTerminal;
+                    synchronized (active) {
+                        payload = active.match.toJSON();
+                        payloadTerminal = active.match.isCompleted() || active.aborted;
+                    }
+                    String form = "AUTH=" + URLEncoder.encode(active.spectatorAuthToken, StandardCharsets.UTF_8)
+                        + "&DATA=" + URLEncoder.encode(payload, StandardCharsets.UTF_8);
+                    SsrfSafeHttpClient.HttpResult resp = httpClient.post(
+                        URI.create(base),
+                        "application/x-www-form-urlencoded",
+                        form.getBytes(StandardCharsets.UTF_8),
+                        Map.of()
+                    );
+                    ObjectNode updated = null;
+                    if (resp.statusCode() == 200) {
+                        String key = resp.bodyUtf8().trim();
+                        synchronized (active) {
+                            boolean keyChanged = !key.isEmpty() && !key.equals(active.spectatorMatchKey);
+                            boolean finalChanged = payloadTerminal && !active.finalPublished;
+                            if (!key.isEmpty()) {
+                                active.spectatorMatchKey = key;
+                            }
+                            if (payloadTerminal) {
+                                active.finalPublished = true;
+                            }
+                            active.lastPublishedError = "";
+                            if (keyChanged || finalChanged) {
+                                updated = buildPublicSnapshotLocked(active);
+                            }
+                        }
+                    } else {
+                        String err = "HTTP " + resp.statusCode();
+                        synchronized (active) {
+                            active.lastPublishedError = err;
+                            if (payloadTerminal) {
+                                updated = buildPublicSnapshotLocked(active);
+                            }
+                        }
+                        LOG.warn(
+                            "Spectator publish rejected for {} (HTTP {}): {}",
+                            active.matchId,
+                            resp.statusCode(),
+                            resp.bodyUtf8().trim()
+                        );
+                    }
+                    if (updated != null) {
+                        sseBroadcaster.publish("match:" + active.matchKey, "update", updated.toString());
+                    }
+                } catch (Exception e) {
+                    ObjectNode updated = null;
+                    synchronized (active) {
+                        active.lastPublishedError = e.getClass().getSimpleName();
+                        if (active.match.isCompleted() || active.aborted) {
+                            updated = buildPublicSnapshotLocked(active);
+                        }
+                    }
+                    if (updated != null) {
+                        sseBroadcaster.publish("match:" + active.matchKey, "update", updated.toString());
+                    }
+                    LOG.warn("Spectator publish failed for {}: {}", active.matchId, e.getMessage());
+                }
+            }
+        });
+    }
+
+    private Game loadGameFromUrl(String gameUrl) throws Exception {
+        String baseUrl = gameUrl.endsWith("/") ? gameUrl : gameUrl + "/";
+        SsrfSafeHttpClient.HttpResult metaResult = httpClient.get(URI.create(baseUrl));
+        if (metaResult.statusCode() != 200) {
+            throw new IllegalArgumentException("Could not load game metadata from " + gameUrl);
+        }
+        JsonNode meta = MAPPER.readTree(metaResult.bodyUtf8());
+        String rulesheetFile = meta.path("rulesheet").asText("");
+        if (!isSafeSingleSegment(rulesheetFile)) {
+            throw new IllegalArgumentException("Game metadata missing rulesheet for " + gameUrl);
+        }
+        SsrfSafeHttpClient.HttpResult rulesResult = httpClient.get(URI.create(baseUrl + rulesheetFile));
+        if (rulesResult.statusCode() != 200) {
+            throw new IllegalArgumentException("Could not load game rulesheet from " + baseUrl + rulesheetFile);
+        }
+        String description = fetchOptionalAsset(baseUrl, meta.path("description").asText(""));
+        String stylesheet = fetchOptionalAsset(baseUrl, meta.path("stylesheet").asText(""));
+        return buildGameFromRepositoryMetadata(baseUrl, meta, rulesResult.bodyUtf8(), description, stylesheet);
+    }
+
+    static Game buildGameFromRepositoryMetadata(
+        String gameUrl,
+        JsonNode meta,
+        String rawRulesheet,
+        String description,
+        String stylesheet
+    ) {
+        String baseUrl = gameUrl.endsWith("/") ? gameUrl : gameUrl + "/";
+        String slug = extractGameSlug(baseUrl);
+        String name = meta.path("gameName").asText("");
+        if (name == null || name.isBlank()) {
+            name = slug;
+        }
+        ObjectNode serialized = MAPPER.createObjectNode();
+        serialized.put("theKey", slug);
+        serialized.put("theName", name);
+        serialized.put("theRepositoryURL", baseUrl);
+        serialized.put("theRulesheet", Game.preprocessRulesheet(rawRulesheet));
+        if (description != null && !description.isBlank()) {
+            serialized.put("theDescription", description);
+        }
+        if (stylesheet != null && !stylesheet.isBlank()) {
+            serialized.put("theStylesheet", stylesheet);
+        }
+        Game game = Game.loadFromJSON(serialized.toString());
+        if (game == null || game.getRules() == null || game.getRules().isEmpty()) {
+            throw new IllegalArgumentException("Could not parse game rulesheet from " + gameUrl);
+        }
+        return game;
+    }
+
+    private String fetchOptionalAsset(String baseUrl, String filename) {
+        if (!isSafeSingleSegment(filename)) {
+            return "";
+        }
+        try {
+            SsrfSafeHttpClient.HttpResult res = httpClient.get(URI.create(baseUrl + filename));
+            return res.statusCode() == 200 ? res.bodyUtf8() : "";
+        } catch (Exception e) {
+            LOG.debug("Optional game asset '{}' skipped for {}: {}", filename, baseUrl, e.getMessage());
+            return "";
+        }
+    }
+
+    private static boolean isSafeSingleSegment(String name) {
+        return name != null
+            && !name.isBlank()
+            && !name.contains("/")
+            && !name.contains("\\")
+            && !name.contains("..");
+    }
+
+    private String validateAndNormalizeGameUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("gameURL is required.");
+        }
+        URI uri = URI.create(rawUrl.trim());
+        String host = uri.getHost();
+        if (host == null || !host.equalsIgnoreCase("games.ggp.org")) {
+            throw new IllegalArgumentException("Only games.ggp.org games are supported.");
+        }
+        String path = uri.normalize().getPath();
+        if (path == null || path.contains("..") || !path.startsWith("/base/games/")) {
+            throw new IllegalArgumentException("Only /base/games/ game URLs are supported.");
+        }
+        String normalized = "https://games.ggp.org" + (path.endsWith("/") ? path : path + "/");
+        return normalized;
+    }
+
+    private void validateBotUrl(String rawUrl) throws Exception {
+        String candidate = rawUrl.trim();
+        if (!candidate.startsWith("http://") && !candidate.startsWith("https://")) {
+            candidate = "http://" + candidate;
+        }
+        httpClient.validateTargetUri(URI.create(candidate));
+    }
+
+    private void evictOldCompletedMatches() {
+        Instant cutoff = Instant.now().minusSeconds(3600);
+        activeMatches.entrySet().removeIf(entry -> {
+            ActiveMatch m = entry.getValue();
+            return (m.match.isCompleted() || m.aborted) && m.createdAt.isBefore(cutoff);
+        });
+    }
+
+    private static String extractGameSlug(String gameUrl) {
+        String trimmed = gameUrl.endsWith("/") ? gameUrl.substring(0, gameUrl.length() - 1) : gameUrl;
+        String[] parts = trimmed.split("/");
+        for (int i = parts.length - 1; i >= 0; i--) {
+            if (!parts[i].isBlank() && !parts[i].matches("v\\d+")) {
+                return parts[i];
+            }
+        }
+        return "game";
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+}
