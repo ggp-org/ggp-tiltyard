@@ -1,0 +1,28 @@
+steps:
+  - name: "gradle:8.8-jdk21"
+    id: "test-and-package"
+    entrypoint: "bash"
+    args:
+      - "-euo"
+      - "pipefail"
+      - "-c"
+      - |
+        TOKEN="$$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
+        ARTIFACT_REGISTRY_TOKEN="$$TOKEN" gradle -p /workspace test shadowJar --no-daemon
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-image"
+    entrypoint: "bash"
+    args:
+      - "-euo"
+      - "pipefail"
+      - "-c"
+      - |
+        cp /workspace/build/libs/ggp-tiltyard-2.0.0.jar /workspace/ggp-tiltyard-2.0.0.jar
+        docker build -t "us-central1-docker.pkg.dev/ggp-database/ggp-images/ggp-tiltyard:2.0.0" /workspace
+
+images:
+  - "us-central1-docker.pkg.dev/ggp-database/ggp-images/ggp-tiltyard:2.0.0"
+
+options:
+  logging: CLOUD_LOGGING_ONLY

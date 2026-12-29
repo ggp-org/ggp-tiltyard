@@ -1,0 +1,18 @@
+{
+  "hosting": {
+    "public": "hosting-public",
+    "ignore": [
+      "firebase.json",
+      "**/.*"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "run": {
+          "serviceId": "ggp-tiltyard",
+          "region": "us-central1"
+        }
+      }
+    ]
+  }
+}
