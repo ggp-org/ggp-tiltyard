@@ -29,6 +29,7 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
     public static final String SCHEDULER_KEY = "SchedulerConfig";
     public static final String SCHEDULER_LEASE_KIND = "SchedulerLease";
     public static final String SCHEDULER_LEASE_KEY = "default";
+    public static final String BUG_REPORT_CONTACT_KIND = "BugReportContact";
 
     private final Datastore datastore;
 
@@ -234,6 +235,23 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
                 tx.rollback();
             }
         }
+    }
+
+    @Override
+    public void saveBugReportContact(BugReportContact record) {
+        if (record == null || record.id() == null || record.id().isBlank()) {
+            return;
+        }
+        Key key = datastore.newKeyFactory().setKind(BUG_REPORT_CONTACT_KIND).newKey(record.id());
+        Entity entity = Entity.newBuilder(key)
+            .set("repo", nullToEmpty(record.repo()))
+            .set("issueNumber", (long) record.issueNumber())
+            .set("issueUrl", nullToEmpty(record.issueUrl()))
+            .set("contactEmail", nullToEmpty(record.contactEmail()))
+            .set("pageUrl", StringValue.newBuilder(nullToEmpty(record.pageUrl())).setExcludeFromIndexes(true).build())
+            .set("createdAtMs", record.createdAtMs())
+            .build();
+        datastore.put(entity);
     }
 
     private static PlayerRecord fromPlayerEntity(Entity e) {

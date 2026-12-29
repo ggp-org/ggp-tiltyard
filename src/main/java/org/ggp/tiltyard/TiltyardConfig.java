@@ -31,7 +31,9 @@ public record TiltyardConfig(
     String firebaseApiKey,
     String firebaseAuthDomain,
     String firebaseAppId,
-    String sessionSecretName
+    String sessionSecretName,
+    String bugScreenshotsBucket,
+    String githubBugPatSecretName
 ) {
     public static final String EXPECTED_TILTYARD_HOST_ID = "90bd08a7df7b8113a45f1e537c1853c3974006b2";
 
@@ -63,7 +65,40 @@ public record TiltyardConfig(
             signingSecretName, allowDatastoreKeyFallback, oidcAudience, oidcAllowedEmails,
             firebaseAuthEnabled, maxPlayersPerUser, allowedOrigins, readRateLimitPerMinute,
             writeRateLimitPerMinute, trustedProxyHops, staticDir, adminEmails,
-            firebaseApiKey, firebaseAuthDomain, firebaseAppId, ""
+            firebaseApiKey, firebaseAuthDomain, firebaseAppId, "", "", ""
+        );
+    }
+
+    public TiltyardConfig(
+        int port,
+        String projectId,
+        String gameRepoUrl,
+        String matchesBaseUrl,
+        String databaseBaseUrl,
+        String avatarsBucket,
+        String signingSecretName,
+        boolean allowDatastoreKeyFallback,
+        String oidcAudience,
+        Set<String> oidcAllowedEmails,
+        boolean firebaseAuthEnabled,
+        int maxPlayersPerUser,
+        Set<String> allowedOrigins,
+        int readRateLimitPerMinute,
+        int writeRateLimitPerMinute,
+        int trustedProxyHops,
+        String staticDir,
+        Set<String> adminEmails,
+        String firebaseApiKey,
+        String firebaseAuthDomain,
+        String firebaseAppId,
+        String sessionSecretName
+    ) {
+        this(
+            port, projectId, gameRepoUrl, matchesBaseUrl, databaseBaseUrl, avatarsBucket,
+            signingSecretName, allowDatastoreKeyFallback, oidcAudience, oidcAllowedEmails,
+            firebaseAuthEnabled, maxPlayersPerUser, allowedOrigins, readRateLimitPerMinute,
+            writeRateLimitPerMinute, trustedProxyHops, staticDir, adminEmails,
+            firebaseApiKey, firebaseAuthDomain, firebaseAppId, sessionSecretName, "", ""
         );
     }
 
@@ -71,6 +106,8 @@ public record TiltyardConfig(
         String projectId = envOrDefault("GOOGLE_CLOUD_PROJECT", "ggp-apollo-hrd");
         String defaultSecret = "projects/" + projectId + "/secrets/tiltyard-signing-key/versions/latest";
         String defaultSessionSecret = "projects/" + projectId + "/secrets/tiltyard-session-secret/versions/latest";
+        String defaultBugScreenshotsBucket = projectId + "-bug-screenshots";
+        String defaultGithubBugPatSecret = "projects/" + projectId + "/secrets/ggp-github-bug-pat/versions/latest";
         Set<String> defaultOrigins = new LinkedHashSet<>(Arrays.asList(
             "https://tiltyard.ggp.org",
             "https://www.ggp.org",
@@ -124,7 +161,9 @@ public record TiltyardConfig(
             envOrDefault("GGP_FIREBASE_API_KEY", ""),
             envOrDefault("GGP_FIREBASE_AUTH_DOMAIN", ""),
             envOrDefault("GGP_FIREBASE_APP_ID", ""),
-            envOrDefault("GGP_SESSION_SECRET", defaultSessionSecret)
+            envOrDefault("GGP_SESSION_SECRET", defaultSessionSecret),
+            envOrDefault("GGP_BUG_SCREENSHOTS_BUCKET", defaultBugScreenshotsBucket),
+            envOrDefault("GGP_GITHUB_BUG_PAT_SECRET", defaultGithubBugPatSecret)
         );
     }
 

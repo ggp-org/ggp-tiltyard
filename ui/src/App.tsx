@@ -8,7 +8,6 @@ import {
   PlayerStatusDot,
   SandboxedBoardFrame,
   StatusBadge,
-  buildBugReportUrl,
   cachedFetchJson,
   cachedFetchText,
   gdlStateToXml,
@@ -17,6 +16,7 @@ import {
   peekCachedJson,
   renderGameState,
   resolveTiltyardAvatarUrl,
+  useBugReportModal,
   useGgpAuth,
   usePlayerActivityMap,
   type PlayerActivityStatus,
@@ -279,6 +279,19 @@ function parseHashParams(): {
     else if (key === 'seatToken') seatToken = val;
   }
   return { tab, game, autostart, mine, seatToken };
+}
+
+function TiltyardNotFoundBugButton() {
+  const { openBugReportModal } = useBugReportModal();
+  return (
+    <button
+      type="button"
+      className="ty-btn"
+      onClick={() => openBugReportModal({ repo: 'ggp-org/ggp-tiltyard', fields: { area: 'Other' } })}
+    >
+      File a bug
+    </button>
+  );
 }
 
 export function App() {
@@ -1158,14 +1171,7 @@ export function App() {
             >
               Return to Tiltyard Overview
             </button>
-            <a
-              className="ty-btn"
-              href={buildBugReportUrl({ repo: 'ggp-org/ggp-tiltyard', fields: { area: 'Other' } })}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              File a bug
-            </a>
+            <TiltyardNotFoundBugButton />
           </div>
         </section>
       )}

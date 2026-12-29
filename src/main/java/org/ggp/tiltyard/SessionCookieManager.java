@@ -314,6 +314,10 @@ public final class SessionCookieManager {
         }
     }
 
+    byte[] deriveSubkey(String domainLabel) {
+        return hmacSha256(resolveHmacKey(), domainLabel.getBytes(StandardCharsets.UTF_8));
+    }
+
     private byte[] computeHmac(byte[] message) {
         return hmacSha256(resolveHmacKey(), message);
     }

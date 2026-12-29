@@ -10,6 +10,7 @@ import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.auth.FirebaseAuth;
 import io.javalin.Javalin;
+import io.javalin.config.SizeUnit;
 import io.javalin.http.Context;
 import io.javalin.http.UploadedFile;
 import java.io.BufferedWriter;
@@ -24,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -79,7 +81,10 @@ public final class TiltyardServer {
     private final OidcTokenVerifier oidcVerifier;
     private final RateLimiter readLimiter;
     private final RateLimiter writeLimiter;
+    private final RateLimiter bugChallengeLimiter;
+    private final RateLimiter bugReportLimiter;
     private final SessionCookieManager sessionCookies;
+    private final BugReportService bugReportService;
     private final Path staticRoot;
 
     private volatile String cachedGamesMetadata = null;
@@ -147,6 +152,36 @@ public final class TiltyardServer {
         Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier,
         OidcTokenVerifier oidcVerifier
     ) {
+        this(
+            config,
+            store,
+            keyProvider,
+            avatarStorage,
+            null,
+            null,
+            httpClient,
+            pingHttpClient,
+            sseBroadcaster,
+            matchHost,
+            authHeaderVerifier,
+            oidcVerifier
+        );
+    }
+
+    public TiltyardServer(
+        TiltyardConfig config,
+        TiltyardStore store,
+        SigningKeyProvider keyProvider,
+        AvatarStorage avatarStorage,
+        AvatarStorage bugScreenshotStorage,
+        BugReportService customBugReportService,
+        SsrfSafeHttpClient httpClient,
+        SsrfSafeHttpClient pingHttpClient,
+        SseBroadcaster sseBroadcaster,
+        DirectMatchHost matchHost,
+        Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier,
+        OidcTokenVerifier oidcVerifier
+    ) {
         this.config = config;
         this.store = store;
         this.keyProvider = keyProvider;
@@ -158,7 +193,18 @@ public final class TiltyardServer {
         this.oidcVerifier = oidcVerifier;
         this.readLimiter = new RateLimiter(config.readRateLimitPerMinute(), Duration.ofMinutes(1));
         this.writeLimiter = new RateLimiter(config.writeRateLimitPerMinute(), Duration.ofMinutes(1));
+        this.bugChallengeLimiter = new RateLimiter(30, Duration.ofMinutes(1));
+        this.bugReportLimiter = new RateLimiter(5, Duration.ofMinutes(15));
         this.sessionCookies = new SessionCookieManager(config.sessionSecretName());
+        this.bugReportService = customBugReportService != null
+            ? customBugReportService
+            : new BugReportService(
+                bugScreenshotStorage,
+                store,
+                () -> this.sessionCookies.deriveSubkey("ggp-bug-report-challenge-v1"),
+                config.githubBugPatSecretName(),
+                BugReportService.DEFAULT_PUBLIC_BASE_URL
+            );
         this.staticRoot = Path.of(config.staticDir()).toAbsolutePath().normalize();
         this.scheduler = new TiltyardScheduler(
             config,
@@ -173,7 +219,10 @@ public final class TiltyardServer {
     public Javalin createApp() {
         Javalin app = Javalin.create(javalinConfig -> {
             javalinConfig.showJavalinBanner = false;
-            javalinConfig.http.maxRequestSize = 4L * 1024L * 1024L;
+            javalinConfig.http.maxRequestSize = 18L * 1024L * 1024L;
+            javalinConfig.jetty.multipartConfig.maxFileSize(6L, SizeUnit.MB);
+            javalinConfig.jetty.multipartConfig.maxTotalRequestSize(18L, SizeUnit.MB);
+            javalinConfig.jetty.multipartConfig.maxInMemoryFileSize(2, SizeUnit.MB);
         });
 
         app.options("/*", ctx -> {
@@ -222,6 +271,11 @@ public final class TiltyardServer {
 
         // Games metadata cache for UI
         app.get("/api/games", this::handleGetGames);
+
+        // Bug report intake & screenshot proxy (account-free, CORS-allowlisted)
+        app.get("/api/bug-reports/challenge", this::handleBugReportChallenge);
+        app.post("/api/bug-reports", this::handleSubmitBugReport);
+        app.get("/api/bug-reports/screenshots/{id}", this::handleGetBugScreenshot);
 
         // Direct match hosting (guest-friendly with 256-bit seat capability tokens)
         app.get("/api/matches", this::handleListMatches);
@@ -697,6 +751,11 @@ public final class TiltyardServer {
                     bytes = is.readNBytes(AvatarService.MAX_AVATAR_BYTES + 1);
                 }
             } else {
+                if (ctx.req().getContentLengthLong() > 2_500_000L) {
+                    ctx.status(413).contentType("application/json; charset=utf-8")
+                        .result("{\"error\":\"Image must be PNG, JPEG, or WebP and <= 2 MiB.\"}");
+                    return;
+                }
                 bytes = ctx.bodyAsBytes();
             }
         } catch (IOException e) {
@@ -730,6 +789,155 @@ public final class TiltyardServer {
         store.savePlayer(updated);
         ctx.contentType("application/json; charset=utf-8")
             .result(playerToJson(updated, updated.isPersonallyOwnedBy(user.uid(), user.email(), user.emailVerified()), true).toString());
+    }
+
+    private void handleBugReportChallenge(Context ctx) {
+        applyApiHeaders(ctx, true);
+        ctx.header("Cache-Control", "no-store");
+        String origin = ctx.header("Origin");
+        if (origin != null && !origin.isBlank() && !config.allowedOrigins().contains(origin)) {
+            ctx.status(403).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Origin is not allowed.\"}");
+            return;
+        }
+        if ("cross-site".equalsIgnoreCase(ctx.header("Sec-Fetch-Site"))) {
+            ctx.status(403).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Cross-site requests are not permitted.\"}");
+            return;
+        }
+        if (!checkRateLimit(ctx, bugChallengeLimiter)) return;
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("token", bugReportService.issueChallengeToken());
+        out.put("configured", bugReportService.isConfigured());
+        out.put("maxScreenshots", BugReportService.MAX_SCREENSHOTS);
+        out.put("maxScreenshotBytes", BugReportService.MAX_SCREENSHOT_BYTES);
+        ctx.contentType("application/json; charset=utf-8").result(out.toString());
+    }
+
+    private void handleSubmitBugReport(Context ctx) {
+        applyApiHeaders(ctx, true);
+        ctx.header("Cache-Control", "no-store");
+        String origin = ctx.header("Origin");
+        if (origin != null && !origin.isBlank() && !config.allowedOrigins().contains(origin)) {
+            ctx.status(403).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Origin is not allowed.\"}");
+            return;
+        }
+        if ("cross-site".equalsIgnoreCase(ctx.header("Sec-Fetch-Site"))) {
+            ctx.status(403).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Cross-site requests are not permitted.\"}");
+            return;
+        }
+        if (!checkRateLimit(ctx, bugReportLimiter)) return;
+
+        String rawPayload;
+        List<BugReportService.UploadedScreenshot> screenshots = new ArrayList<>();
+        String contentType = ctx.contentType() == null ? "" : ctx.contentType().toLowerCase(Locale.ROOT);
+        try {
+            if (contentType.contains("multipart/form-data")) {
+                rawPayload = ctx.formParam("payload");
+                List<UploadedFile> files = ctx.uploadedFiles("screenshots");
+                if (files.size() > BugReportService.MAX_SCREENSHOTS) {
+                    ctx.status(400).contentType("application/json; charset=utf-8")
+                        .result("{\"errorCode\":\"too_many_screenshots\",\"error\":\"You can attach at most 3 screenshots.\"}");
+                    return;
+                }
+                for (UploadedFile file : files) {
+                    try (InputStream is = file.content()) {
+                        byte[] data = is.readNBytes(BugReportService.MAX_SCREENSHOT_BYTES + 1);
+                        if (data.length > BugReportService.MAX_SCREENSHOT_BYTES) {
+                            ctx.status(400).contentType("application/json; charset=utf-8")
+                                .result("{\"errorCode\":\"screenshot_too_large\",\"error\":\"Each screenshot must be 5 MB or smaller.\"}");
+                            return;
+                        }
+                        screenshots.add(new BugReportService.UploadedScreenshot(file.filename(), data));
+                    }
+                }
+            } else {
+                if (ctx.req().getContentLengthLong() > 128_000L) {
+                    ctx.status(413).contentType("application/json; charset=utf-8")
+                        .result("{\"error\":\"Bug report payload is too large.\"}");
+                    return;
+                }
+                rawPayload = ctx.body();
+            }
+        } catch (IOException e) {
+            ctx.status(400).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Failed reading bug report request.\"}");
+            return;
+        }
+
+        if (rawPayload == null || rawPayload.isBlank()) {
+            ctx.status(400).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Missing bug report payload.\"}");
+            return;
+        }
+
+        JsonNode json;
+        try {
+            json = MAPPER.readTree(rawPayload);
+        } catch (Exception e) {
+            ctx.status(400).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Invalid JSON payload.\"}");
+            return;
+        }
+
+        Map<String, String> fields = new LinkedHashMap<>();
+        JsonNode fieldsNode = json.path("fields");
+        if (fieldsNode.isObject()) {
+            fieldsNode.fields().forEachRemaining(entry -> {
+                if (entry.getValue().isTextual()) {
+                    fields.put(entry.getKey(), entry.getValue().asText(""));
+                }
+            });
+        }
+
+        BugReportService.SubmissionRequest req = new BugReportService.SubmissionRequest(
+            json.path("repo").asText(""),
+            json.path("title").asText(""),
+            json.path("whatHappened").asText(""),
+            json.path("expectedBehavior").asText(""),
+            json.path("steps").asText(""),
+            json.path("pageUrl").asText(""),
+            json.path("environment").asText(""),
+            json.path("contactEmail").asText(""),
+            fields,
+            json.path("challengeToken").asText(""),
+            json.path("website").asText(""),
+            screenshots
+        );
+
+        BugReportService.SubmissionOutcome outcome = bugReportService.submit(req);
+        ObjectNode out = MAPPER.createObjectNode();
+        if (outcome.ok()) {
+            out.put("issueNumber", outcome.issueNumber());
+            out.put("issueUrl", outcome.issueUrl());
+            out.put("repo", outcome.repo());
+            out.put("screenshotCount", outcome.screenshotCount());
+        } else {
+            out.put("errorCode", outcome.errorCode());
+            out.put("error", outcome.errorMessage());
+        }
+        ctx.status(outcome.httpStatus()).contentType("application/json; charset=utf-8").result(out.toString());
+    }
+
+    private void handleGetBugScreenshot(Context ctx) {
+        if (!checkRateLimit(ctx, readLimiter)) return;
+        String id = ctx.pathParam("id");
+        Optional<AvatarStorage.StoredAvatar> stored = bugReportService.getScreenshot(id);
+        if (stored.isEmpty()) {
+            applyHeaders(ctx, SecurityHeaders.apiDefaults());
+            ctx.status(404).contentType("application/json; charset=utf-8").result("{\"error\":\"Not found\"}");
+            return;
+        }
+        ctx.header("X-Content-Type-Options", "nosniff");
+        ctx.header("Content-Security-Policy", "default-src 'none'; sandbox");
+        ctx.header("Cross-Origin-Resource-Policy", "cross-origin");
+        ctx.header("Referrer-Policy", "no-referrer");
+        ctx.header("X-Frame-Options", "DENY");
+        ctx.header("Content-Disposition", "inline");
+        ctx.header("Cache-Control", "public, max-age=31536000, immutable");
+        ctx.contentType(stored.get().contentType()).result(stored.get().bytes());
     }
 
     private void handleListTournaments(Context ctx) {
@@ -1542,6 +1750,12 @@ public final class TiltyardServer {
         } catch (Exception e) {
             LOG.warn("GCS avatar storage disabled: {}", e.getClass().getSimpleName());
         }
+        AvatarStorage bugScreenshotStorage = null;
+        try {
+            bugScreenshotStorage = new AvatarStorage.GcsAvatarStorage(config.bugScreenshotsBucket());
+        } catch (Exception e) {
+            LOG.warn("GCS bug screenshot storage disabled: {}", e.getClass().getSimpleName());
+        }
         SsrfSafeHttpClient httpClient = new SsrfSafeHttpClient(
             Duration.ofSeconds(5),
             Duration.ofSeconds(30),
@@ -1566,6 +1780,8 @@ public final class TiltyardServer {
             store,
             keyProvider,
             avatarStorage,
+            bugScreenshotStorage,
+            null,
             httpClient,
             pingHttpClient,
             sseBroadcaster,

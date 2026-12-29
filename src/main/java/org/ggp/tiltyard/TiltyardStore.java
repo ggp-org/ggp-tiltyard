@@ -34,6 +34,19 @@ public interface TiltyardStore {
     default void releaseSchedulingLease(String ownerId) {
     }
 
+    default void saveBugReportContact(BugReportContact record) {
+    }
+
+    record BugReportContact(
+        String id,
+        String repo,
+        int issueNumber,
+        String issueUrl,
+        String contactEmail,
+        String pageUrl,
+        long createdAtMs
+    ) {}
+
     record SchedulerState(boolean isDrained, boolean isDrainedExceptTournament) {
         public static SchedulerState pausedDefault() {
             return new SchedulerState(true, false);
