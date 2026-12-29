@@ -8,6 +8,7 @@ import {
   PlayerStatusDot,
   SandboxedBoardFrame,
   StatusBadge,
+  buildBugReportUrl,
   cachedFetchJson,
   cachedFetchText,
   gdlStateToXml,
@@ -1111,15 +1112,42 @@ export function App() {
     };
   }, [sortedGameKeys, games]);
 
+  const getBugReportFields = useCallback(() => {
+    const areaByTab: Record<TabKey, string> = {
+      play: 'Play a Match',
+      players: 'Players / Registration',
+      tournaments: 'Tournaments',
+      overview: 'Overview / Live Matches',
+      admin: 'Admin'
+    };
+    let subject: string | undefined;
+    if (activeTab === 'play' && (activeMatch?.matchId || activeMatch?.matchKey)) {
+      subject = `Match ${activeMatch.matchId || activeMatch.matchKey}`;
+    } else if (activeTab === 'players' && selectedPlayerName) {
+      subject = `Player ${selectedPlayerName}`;
+    } else if (activeTab === 'tournaments' && selectedTournament) {
+      subject = `Tournament ${selectedTournament.name || selectedTournament.id}`;
+    }
+    return {
+      area: areaByTab[activeTab],
+      subject
+    };
+  }, [activeTab, activeMatch?.matchId, activeMatch?.matchKey, selectedPlayerName, selectedTournament]);
+
   return (
-    <AppShell activeSection="tiltyard" subNav={subNav}>
+    <AppShell
+      activeSection="tiltyard"
+      subNav={subNav}
+      bugReportRepo="ggp-org/ggp-tiltyard"
+      bugReportFields={getBugReportFields}
+    >
       {isUnknownPath && (
         <section className="ty-card" style={{ marginBottom: '1.25rem' }}>
           <h1 className="ty-page-title">Page not found</h1>
           <AlertBanner tone="warning">
             No Tiltyard page exists at <code>{window.location.pathname}</code>.
           </AlertBanner>
-          <div style={{ marginTop: '0.75rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.75rem' }}>
             <button
               type="button"
               className="ty-btn ty-btn-primary"
@@ -1130,6 +1158,14 @@ export function App() {
             >
               Return to Tiltyard Overview
             </button>
+            <a
+              className="ty-btn"
+              href={buildBugReportUrl({ repo: 'ggp-org/ggp-tiltyard', fields: { area: 'Other' } })}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              File a bug
+            </a>
           </div>
         </section>
       )}

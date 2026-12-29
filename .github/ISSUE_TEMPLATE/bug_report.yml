@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a bug on tiltyard.ggp.org
+labels: ["bug"]
+body:
+  - type: input
+    id: page_url
+    attributes:
+      label: Page URL
+      placeholder: https://tiltyard.ggp.org/...
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Play a Match
+        - Players / Registration
+        - Tournaments
+        - Overview / Live Matches
+        - Admin
+        - Sign-in / Account
+        - Other
+  - type: input
+    id: subject
+    attributes:
+      label: Match ID / Player / Tournament
+      placeholder: Optional match ID, player name, or tournament
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      placeholder: Describe what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected behavior
+      placeholder: What did you expect to happen?
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Go to '...'
+        2. Click on '...'
+        3. See error
+  - type: input
+    id: environment
+    attributes:
+      label: Browser / Device
+      placeholder: e.g., Chrome 131 on macOS · 1440×900
