@@ -438,6 +438,11 @@ public final class DirectMatchHost {
                 summary.put("isCompleted", active.match.isCompleted());
                 summary.put("isAborted", active.aborted);
                 summary.put("createdAt", active.createdAt.toString());
+                var stateTimes = active.match.getStateTimeHistory();
+                long lastMoveAt = (stateTimes != null && !stateTimes.isEmpty() && stateTimes.get(stateTimes.size() - 1) != null)
+                    ? stateTimes.get(stateTimes.size() - 1).getTime()
+                    : active.createdAt.toEpochMilli();
+                summary.put("lastMoveAt", lastMoveAt);
                 summary.put("spectatorMatchKey", active.spectatorMatchKey);
                 ArrayNode players = summary.putArray("playerNames");
                 active.playerNames.forEach(players::add);

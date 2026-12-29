@@ -11,6 +11,7 @@ import {
   cachedFetchJson,
   cachedFetchText,
   gdlStateToXml,
+  getMatchLifecycleStatus,
   isRealPlayerName,
   peekCachedJson,
   renderGameState,
@@ -183,6 +184,7 @@ interface MatchSummary {
   isAborted: boolean;
   playerNames: string[];
   createdAt: string;
+  lastMoveAt?: number;
   spectatorMatchKey?: string;
 }
 
@@ -235,6 +237,7 @@ function toneForStatus(status: string): StatusTone {
   const s = (status || '').toLowerCase();
   if (s === 'available' || s === 'ok' || s === 'completed') return 'success';
   if (s === 'error' || s === 'aborted') return 'danger';
+  if (s === 'abandoned') return 'neutral';
   return 'info';
 }
 
@@ -1231,7 +1234,8 @@ export function App() {
                   key: 'status',
                   header: 'Status',
                   render: (m) => {
-                    const label = m.isAborted ? 'aborted' : m.isCompleted ? 'completed' : 'active';
+                    const lifecycle = getMatchLifecycleStatus(m);
+                    const label = lifecycle === 'in_progress' ? 'active' : lifecycle;
                     return <StatusBadge tone={toneForStatus(label)} label={label} />;
                   }
                 },
@@ -2384,7 +2388,8 @@ export function App() {
                       key: 'status',
                       header: 'Status',
                       render: (m) => {
-                        const label = m.isAborted ? 'aborted' : m.isCompleted ? 'completed' : 'active';
+                        const lifecycle = getMatchLifecycleStatus(m);
+                        const label = lifecycle === 'in_progress' ? 'active' : lifecycle;
                         return <StatusBadge tone={toneForStatus(label)} label={label} />;
                       }
                     },
