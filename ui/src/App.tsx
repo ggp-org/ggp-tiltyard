@@ -253,6 +253,7 @@ function parseHashParams(): {
   tab: TabKey | null;
   game: string;
   autostart: boolean;
+  mine: boolean;
   seatToken: string;
 } {
   const raw = window.location.hash.replace(/^#/, '');
@@ -264,6 +265,7 @@ function parseHashParams(): {
       : null;
   let game = '';
   let autostart = false;
+  let mine = false;
   let seatToken = '';
   for (let i = tab ? 1 : 0; i < parts.length; i++) {
     const part = parts[i] ?? '';
@@ -272,9 +274,10 @@ function parseHashParams(): {
     const val = eqIdx >= 0 ? decodeURIComponent(part.slice(eqIdx + 1)) : '';
     if (key === 'game') game = val.trim();
     else if (key === 'autostart') autostart = val === '1' || val.toLowerCase() === 'true' || eqIdx < 0;
+    else if (key === 'mine') mine = val === '1' || val.toLowerCase() === 'true' || eqIdx < 0;
     else if (key === 'seatToken') seatToken = val;
   }
-  return { tab, game, autostart, seatToken };
+  return { tab, game, autostart, mine, seatToken };
 }
 
 export function App() {
@@ -440,6 +443,9 @@ export function App() {
       if (parsed.tab) {
         setActiveTab(parsed.tab);
       }
+      if (parsed.tab === 'players') {
+        setMyPlayersOnly(parsed.mine);
+      }
       if (parsed.tab === 'play' && parsed.game) {
         setPendingPlayGameKey(parsed.game);
         if (parsed.autostart) {
@@ -501,10 +507,10 @@ export function App() {
   }, [loadDashboard, auth.loading, auth.user?.uid, auth.user?.isAdmin]);
 
   useEffect(() => {
-    if (!auth.user) {
+    if (!auth.loading && !auth.user) {
       setMyPlayersOnly(false);
     }
-  }, [auth.user]);
+  }, [auth.loading, auth.user]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1770,7 +1776,17 @@ export function App() {
                     <input
                       type="checkbox"
                       checked={myPlayersOnly}
-                      onChange={(e) => setMyPlayersOnly(e.target.checked)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setMyPlayersOnly(checked);
+                        if (activeTab === 'players') {
+                          window.history.replaceState(
+                            null,
+                            '',
+                            `${window.location.pathname}${window.location.search}${checked ? '#players&mine=1' : '#players'}`
+                          );
+                        }
+                      }}
                     />
                     My players only
                   </label>
@@ -2221,7 +2237,8 @@ export function App() {
                   className="ty-btn"
                   onClick={() => {
                     setActiveTab('players');
-                    window.location.hash = 'players';
+                    setMyPlayersOnly(true);
+                    window.location.hash = 'players&mine=1';
                   }}
                 >
                   Go to My Players
