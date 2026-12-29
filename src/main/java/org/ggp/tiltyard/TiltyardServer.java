@@ -1561,6 +1561,15 @@ public final class TiltyardServer {
         );
         LOG.info("Starting ggp-tiltyard on port {} (project={}, fallbackKey={})",
             config.port(), config.projectId(), config.allowDatastoreKeyFallback());
-        server.createApp().start(config.port());
+        Javalin app = server.createApp();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            LOG.info("Received shutdown signal; aborting active matches cleanly...");
+            matchHost.shutdownGracefully(Duration.ofSeconds(6));
+            try {
+                app.stop();
+            } catch (Exception ignored) {
+            }
+        }, "tiltyard-shutdown"));
+        app.start(config.port());
     }
 }

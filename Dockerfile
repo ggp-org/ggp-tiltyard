@@ -7,4 +7,4 @@ USER ggp
 ENV PORT=8080
 ENV GGP_STATIC_DIR=/app/static
 EXPOSE 8080
-ENTRYPOINT ["java", "-Djava.awt.headless=true", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]
+ENTRYPOINT ["java", "-Djava.awt.headless=true", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=50.0", "-XX:ReservedCodeCacheSize=32m", "-jar", "/app/app.jar"]

@@ -1022,6 +1022,193 @@ class TiltyardServerTest {
         }
     }
 
+    @Test
+    void completedMatchIsArchivedOutOfActiveMatchesButSnapshotRemainsAvailable() throws Exception {
+        JsonNode meta = MAPPER.readTree("{\"gameName\":\"Archive Test\",\"rulesheet\":\"mini.kif\",\"version\":0,\"numRoles\":2}");
+        String rulesheet = """
+            (role xplayer)
+            (role oplayer)
+            (init (cell 1 1 b))
+            (init (cell 1 2 b))
+            (init (control xplayer))
+            (<= (legal xplayer (mark ?m ?n)) (true (cell ?m ?n b)) (true (control xplayer)))
+            (<= (legal oplayer noop) (true (control xplayer)))
+            (<= (next (cell ?m ?n x)) (does xplayer (mark ?m ?n)))
+            (<= (next (cell ?m ?n b)) (true (cell ?m ?n b)) (not (does xplayer (mark ?m ?n))))
+            (<= terminal (not (true (cell 1 1 b))))
+            (goal xplayer 100)
+            (goal oplayer 0)
+            """;
+        org.ggp.base.util.game.Game game = DirectMatchHost.buildGameFromRepositoryMetadata(
+            "https://games.ggp.org/base/games/archive/v0/", meta, rulesheet, "", ""
+        );
+        TiltyardConfig cfg = new TiltyardConfig(
+            0, "ggp-apollo-hrd", "https://games.ggp.org/base/", "",
+            "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+            "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+            1000, 1000, 1, "/nonexistent-static", Set.of(), "", "", ""
+        );
+        DirectMatchHost host = new DirectMatchHost(
+            cfg, SigningKeyProvider.forTests(null), new SsrfSafeHttpClient(), new SseBroadcaster()
+        );
+        DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+            new DirectMatchHost.StartMatchRequest("https://games.ggp.org/base/games/archive/v0/", List.of("human", "random"), -1, 10, 10, "test"),
+            "https://games.ggp.org/base/games/archive/v0/", game, List.of()
+        );
+        DirectMatchHost.ActiveMatch active = host.getActiveMatchForTest(started.matchKey());
+        DirectMatchHost.MoveResult res = host.submitHumanMove(
+            started.matchKey(), 0, 0, "( mark 1 1 )", started.humanSeatTokens().get(0)
+        );
+        assertEquals(200, res.statusCode());
+        DirectMatchHost.MatchOutcome outcome = active.finishedFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertTrue(outcome.completed());
+        assertEquals(0, host.activeMatchCount());
+        assertTrue(host.getMatchSnapshot(started.matchKey()).orElseThrow().path("isCompleted").asBoolean());
+        assertEquals(1, host.listMatches().size());
+        assertTrue(host.listMatches().get(0).path("isCompleted").asBoolean());
+        DirectMatchHost.MoveResult staleMove = host.submitHumanMove(
+            started.matchKey(), 0, 1, "( mark 1 1 )", started.humanSeatTokens().get(0)
+        );
+        assertEquals(409, staleMove.statusCode());
+        host.shutdownGracefully(java.time.Duration.ofSeconds(2));
+    }
+
+    @Test
+    void idleMatchReaperAbortsAndPublishesToSpectator() throws Exception {
+        java.util.List<String> payloads = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        HttpServer stubSpectator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        stubSpectator.createContext("/", exchange -> {
+            String form = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            for (String part : form.split("&")) {
+                if (part.startsWith("DATA=")) {
+                    payloads.add(java.net.URLDecoder.decode(part.substring(5), StandardCharsets.UTF_8));
+                }
+            }
+            byte[] resp = "reapedkey123\n".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        stubSpectator.start();
+        try {
+            String stubUrl = "http://127.0.0.1:" + stubSpectator.getAddress().getPort() + "/";
+            JsonNode meta = MAPPER.readTree("{\"gameName\":\"Idle Test\",\"rulesheet\":\"idle.kif\",\"version\":0,\"numRoles\":2}");
+            String rulesheet = """
+                (role xplayer)
+                (role oplayer)
+                (init (cell 1 1 b))
+                (init (cell 1 2 b))
+                (init (control xplayer))
+                (<= (legal xplayer (mark ?m ?n)) (true (cell ?m ?n b)) (true (control xplayer)))
+                (<= (legal oplayer noop) (true (control xplayer)))
+                (<= (next (cell ?m ?n x)) (does xplayer (mark ?m ?n)))
+                (<= (next (cell ?m ?n b)) (true (cell ?m ?n b)) (not (does xplayer (mark ?m ?n))))
+                (<= terminal (not (true (cell 1 1 b))))
+                (goal xplayer 100)
+                (goal oplayer 0)
+                """;
+            org.ggp.base.util.game.Game game = DirectMatchHost.buildGameFromRepositoryMetadata(
+                "https://games.ggp.org/base/games/idle/v0/", meta, rulesheet, "", ""
+            );
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", stubUrl,
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static", Set.of(), "", "", ""
+            );
+            DirectMatchHost host = new DirectMatchHost(
+                cfg, SigningKeyProvider.forTests(null), SsrfSafeHttpClient.forLoopbackTests(1024 * 1024),
+                new SseBroadcaster(), java.time.Duration.ofMinutes(30)
+            );
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest("https://games.ggp.org/base/games/idle/v0/", List.of("human", "random"), -1, 10, 10, "test"),
+                "https://games.ggp.org/base/games/idle/v0/", game, List.of()
+            );
+            DirectMatchHost.ActiveMatch active = host.getActiveMatchForTest(started.matchKey());
+            active.lastActivityAtMs = System.currentTimeMillis() - java.time.Duration.ofMinutes(31).toMillis();
+
+            int reaped = host.reapIdleMatches();
+            assertEquals(1, reaped);
+            assertEquals(0, host.activeMatchCount());
+            assertTrue(host.getMatchSnapshot(started.matchKey()).orElseThrow().path("isAborted").asBoolean());
+            assertTrue(payloads.stream().anyMatch(p -> {
+                try {
+                    return MAPPER.readTree(p).path("isAborted").asBoolean();
+                } catch (Exception e) {
+                    return false;
+                }
+            }));
+            host.shutdownGracefully(java.time.Duration.ofSeconds(2));
+        } finally {
+            stubSpectator.stop(0);
+        }
+    }
+
+    @Test
+    void shutdownGracefullyAbortsAndPublishesActiveMatches() throws Exception {
+        java.util.List<String> payloads = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        HttpServer stubSpectator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        stubSpectator.createContext("/", exchange -> {
+            String form = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            for (String part : form.split("&")) {
+                if (part.startsWith("DATA=")) {
+                    payloads.add(java.net.URLDecoder.decode(part.substring(5), StandardCharsets.UTF_8));
+                }
+            }
+            byte[] resp = "shutdownkey123\n".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        stubSpectator.start();
+        try {
+            String stubUrl = "http://127.0.0.1:" + stubSpectator.getAddress().getPort() + "/";
+            JsonNode meta = MAPPER.readTree("{\"gameName\":\"Shutdown Test\",\"rulesheet\":\"sd.kif\",\"version\":0,\"numRoles\":2}");
+            String rulesheet = """
+                (role xplayer)
+                (role oplayer)
+                (init (cell 1 1 b))
+                (init (cell 1 2 b))
+                (init (control xplayer))
+                (<= (legal xplayer (mark ?m ?n)) (true (cell ?m ?n b)) (true (control xplayer)))
+                (<= (legal oplayer noop) (true (control xplayer)))
+                (<= (next (cell ?m ?n x)) (does xplayer (mark ?m ?n)))
+                (<= (next (cell ?m ?n b)) (true (cell ?m ?n b)) (not (does xplayer (mark ?m ?n))))
+                (<= terminal (not (true (cell 1 1 b))))
+                (goal xplayer 100)
+                (goal oplayer 0)
+                """;
+            org.ggp.base.util.game.Game game = DirectMatchHost.buildGameFromRepositoryMetadata(
+                "https://games.ggp.org/base/games/sd/v0/", meta, rulesheet, "", ""
+            );
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", stubUrl,
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static", Set.of(), "", "", ""
+            );
+            DirectMatchHost host = new DirectMatchHost(
+                cfg, SigningKeyProvider.forTests(null), SsrfSafeHttpClient.forLoopbackTests(1024 * 1024), new SseBroadcaster()
+            );
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest("https://games.ggp.org/base/games/sd/v0/", List.of("human", "random"), -1, 10, 10, "test"),
+                "https://games.ggp.org/base/games/sd/v0/", game, List.of()
+            );
+            host.shutdownGracefully(java.time.Duration.ofSeconds(3));
+            assertEquals(0, host.activeMatchCount());
+            assertTrue(host.getMatchSnapshot(started.matchKey()).orElseThrow().path("isAborted").asBoolean());
+            assertTrue(payloads.stream().anyMatch(p -> {
+                try {
+                    return MAPPER.readTree(p).path("isAborted").asBoolean();
+                } catch (Exception e) {
+                    return false;
+                }
+            }));
+        } finally {
+            stubSpectator.stop(0);
+        }
+    }
+
     private HttpResponse<String> get(String path) throws Exception {
         return client.send(HttpRequest.newBuilder(URI.create(baseUrl + path)).GET().build(), HttpResponse.BodyHandlers.ofString());
     }

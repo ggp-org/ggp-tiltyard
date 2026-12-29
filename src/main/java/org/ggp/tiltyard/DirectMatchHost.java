@@ -21,9 +21,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import org.ggp.base.server.request.RequestBuilder;
 import org.ggp.base.util.game.Game;
@@ -48,24 +51,40 @@ import org.slf4j.LoggerFactory;
  *   <li>Uses {@link SsrfSafeHttpClient} for all outbound GGP bot and game repo requests.</li>
  *   <li>Issues 256-bit {@link CryptoTokens} per-seat capability tokens for zero-login guest human play.</li>
  *   <li>Streams state transitions in real time via {@link SseBroadcaster}.</li>
- *   <li>Retains active matches bounded in memory with automatic completion/abort publishing to ggp-spectator.</li>
+ *   <li>Archives completed/aborted matches as lightweight snapshots and drains {@link GdlPool} when idle.</li>
+ *   <li>Auto-aborts idle unfinished matches and supports graceful {@code SIGTERM} shutdown.</li>
  * </ul>
  */
 public final class DirectMatchHost {
     private static final Logger LOG = LoggerFactory.getLogger(DirectMatchHost.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int MAX_ACTIVE_MATCHES = 200;
+    private static final int MAX_FINISHED_SNAPSHOTS = 100;
+    private static final Duration FINISHED_SNAPSHOT_TTL = Duration.ofHours(1);
+    private static final Duration DEFAULT_IDLE_MATCH_TIMEOUT = Duration.ofMinutes(30);
+    private static final int MATCHES_BETWEEN_POOL_DRAINS = 2;
     private static final int MAX_MATCH_STEPS = 200;
     private static final int MIN_CLOCK_SECONDS = 2;
     private static final int MAX_START_CLOCK_SECONDS = 120;
     private static final int MAX_PLAY_CLOCK_SECONDS = 60;
 
+    private record FinishedMatchRecord(ObjectNode snapshot, ObjectNode summary, Instant finishedAt) {}
+
     private final TiltyardConfig config;
     private final SigningKeyProvider keyProvider;
     private final SsrfSafeHttpClient httpClient;
     private final SseBroadcaster sseBroadcaster;
+    private final Duration idleMatchTimeout;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "tiltyard-match-reaper");
+        t.setDaemon(true);
+        return t;
+    });
     private final ConcurrentHashMap<String, ActiveMatch> activeMatches = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, FinishedMatchRecord> finishedSnapshots = new ConcurrentHashMap<>();
+    private final ReentrantReadWriteLock gdlPoolLock = new ReentrantReadWriteLock();
+    private final AtomicInteger completedSinceDrain = new AtomicInteger();
     private volatile Consumer<MatchOutcome> completionListener;
 
     public record StartMatchRequest(
@@ -123,6 +142,7 @@ public final class DirectMatchHost {
         boolean aborted;
         boolean advancing;
         boolean outcomeNotified;
+        volatile long lastActivityAtMs;
         volatile String spectatorMatchKey = "";
         volatile boolean finalPublished = false;
         volatile String lastPublishedError = "";
@@ -158,6 +178,7 @@ public final class DirectMatchHost {
             this.pendingErrors = new String[roleNames.size()];
             this.legalMoveCounts = new int[roleNames.size()];
             this.createdAt = Instant.now();
+            this.lastActivityAtMs = this.createdAt.toEpochMilli();
         }
 
         boolean hasComputerPlayers() {
@@ -189,10 +210,24 @@ public final class DirectMatchHost {
         SsrfSafeHttpClient httpClient,
         SseBroadcaster sseBroadcaster
     ) {
+        this(config, keyProvider, httpClient, sseBroadcaster, DEFAULT_IDLE_MATCH_TIMEOUT);
+    }
+
+    DirectMatchHost(
+        TiltyardConfig config,
+        SigningKeyProvider keyProvider,
+        SsrfSafeHttpClient httpClient,
+        SseBroadcaster sseBroadcaster,
+        Duration idleMatchTimeout
+    ) {
         this.config = config;
         this.keyProvider = keyProvider;
         this.httpClient = httpClient;
         this.sseBroadcaster = sseBroadcaster;
+        this.idleMatchTimeout = idleMatchTimeout == null ? DEFAULT_IDLE_MATCH_TIMEOUT : idleMatchTimeout;
+        if (!this.idleMatchTimeout.isZero() && !this.idleMatchTimeout.isNegative()) {
+            this.reaper.scheduleAtFixedRate(this::reapIdleAndExpiredMatches, 5, 5, TimeUnit.MINUTES);
+        }
     }
 
     public void setCompletionListener(Consumer<MatchOutcome> completionListener) {
@@ -200,7 +235,7 @@ public final class DirectMatchHost {
     }
 
     public StartMatchResult startMatch(StartMatchRequest req, List<PlayerRecord> registeredPlayers) throws Exception {
-        evictOldCompletedMatches();
+        reapIdleAndExpiredMatches();
         if (activeMatches.size() >= MAX_ACTIVE_MATCHES) {
             throw new IllegalStateException("Server match capacity reached; please try again shortly.");
         }
@@ -220,103 +255,112 @@ public final class DirectMatchHost {
         Game game,
         List<PlayerRecord> registeredPlayers
     ) throws Exception {
-        List<Role> roles = Role.computeRoles(game.getRules());
-        if (roles.size() != req.playerCodes().size()) {
-            throw new IllegalArgumentException(
-                "Game has " + roles.size() + " roles, but " + req.playerCodes().size() + " player entries were provided."
-            );
-        }
-
-        Map<String, PlayerRecord> playersByName = new HashMap<>();
-        for (PlayerRecord p : registeredPlayers) {
-            playersByName.put(p.name(), p);
-        }
-
-        List<String> roleNames = new ArrayList<>(roles.size());
-        List<String> playerNames = new ArrayList<>(roles.size());
-        List<String> playerUrls = new ArrayList<>(roles.size());
-        List<Boolean> isHuman = new ArrayList<>(roles.size());
-        List<Boolean> isRandom = new ArrayList<>(roles.size());
+        ActiveMatch active;
         Map<Integer, String> seatTokens = new HashMap<>();
-
-        for (int i = 0; i < roles.size(); i++) {
-            roleNames.add(roles.get(i).getName().getValue());
-            String code = req.playerCodes().get(i) == null ? "" : req.playerCodes().get(i).trim();
-            if (code.isEmpty() || code.equalsIgnoreCase("human")) {
-                playerNames.add("Human");
-                playerUrls.add(null);
-                isHuman.add(true);
-                isRandom.add(false);
-                seatTokens.put(i, CryptoTokens.generateToken());
-            } else if (code.equalsIgnoreCase("random")) {
-                playerNames.add("Random");
-                playerUrls.add(null);
-                isHuman.add(false);
-                isRandom.add(true);
-            } else if (code.startsWith("tiltyard://")) {
-                String name = code.substring("tiltyard://".length());
-                PlayerRecord p = playersByName.get(name);
-                if (p == null || p.url().isBlank()) {
-                    throw new IllegalArgumentException("Unknown or unconfigured Tiltyard player: " + name);
-                }
-                String normalizedUrl = validateAndNormalizeBotUrl(p.url());
-                playerNames.add(p.name());
-                playerUrls.add(normalizedUrl);
-                isHuman.add(false);
-                isRandom.add(false);
-            } else {
-                String normalizedUrl = validateAndNormalizeBotUrl(code);
-                playerNames.add("RemoteBot");
-                playerUrls.add(normalizedUrl);
-                isHuman.add(false);
-                isRandom.add(false);
+        gdlPoolLock.readLock().lock();
+        try {
+            List<Role> roles = Role.computeRoles(game.getRules());
+            if (roles.size() != req.playerCodes().size()) {
+                throw new IllegalArgumentException(
+                    "Game has " + roles.size() + " roles, but " + req.playerCodes().size() + " player entries were provided."
+                );
             }
+
+            Map<String, PlayerRecord> playersByName = new HashMap<>();
+            for (PlayerRecord p : registeredPlayers) {
+                playersByName.put(p.name(), p);
+            }
+
+            List<String> roleNames = new ArrayList<>(roles.size());
+            List<String> playerNames = new ArrayList<>(roles.size());
+            List<String> playerUrls = new ArrayList<>(roles.size());
+            List<Boolean> isHuman = new ArrayList<>(roles.size());
+            List<Boolean> isRandom = new ArrayList<>(roles.size());
+
+            for (int i = 0; i < roles.size(); i++) {
+                roleNames.add(roles.get(i).getName().getValue());
+                String code = req.playerCodes().get(i) == null ? "" : req.playerCodes().get(i).trim();
+                if (code.isEmpty() || code.equalsIgnoreCase("human")) {
+                    playerNames.add("Human");
+                    playerUrls.add(null);
+                    isHuman.add(true);
+                    isRandom.add(false);
+                    seatTokens.put(i, CryptoTokens.generateToken());
+                } else if (code.equalsIgnoreCase("random")) {
+                    playerNames.add("Random");
+                    playerUrls.add(null);
+                    isHuman.add(false);
+                    isRandom.add(true);
+                } else if (code.startsWith("tiltyard://")) {
+                    String name = code.substring("tiltyard://".length());
+                    PlayerRecord p = playersByName.get(name);
+                    if (p == null || p.url().isBlank()) {
+                        throw new IllegalArgumentException("Unknown or unconfigured Tiltyard player: " + name);
+                    }
+                    String normalizedUrl = validateAndNormalizeBotUrl(p.url());
+                    playerNames.add(p.name());
+                    playerUrls.add(normalizedUrl);
+                    isHuman.add(false);
+                    isRandom.add(false);
+                } else {
+                    String normalizedUrl = validateAndNormalizeBotUrl(code);
+                    playerNames.add("RemoteBot");
+                    playerUrls.add(normalizedUrl);
+                    isHuman.add(false);
+                    isRandom.add(false);
+                }
+            }
+
+            int startClock = clamp(req.startClock(), MIN_CLOCK_SECONDS, MAX_START_CLOCK_SECONDS);
+            int playClock = clamp(req.playClock(), MIN_CLOCK_SECONDS, MAX_PLAY_CLOCK_SECONDS);
+            String gameSlug = extractGameSlug(normalizedGameUrl);
+            String matchId = "tiltyard." + gameSlug + "." + System.currentTimeMillis();
+            String matchKey = CryptoTokens.generateToken(16);
+
+            Match match = new Match(
+                matchId,
+                Math.max(-1, req.previewClock()),
+                startClock,
+                playClock,
+                game,
+                req.tournamentName() == null ? "tiltyard_requested" : req.tournamentName()
+            );
+            match.setPlayerNamesFromHost(playerNames);
+            match.setWhichPlayersAreHuman(isHuman);
+            keyProvider.getKeyPair().ifPresent(match::setCryptographicKeys);
+            match.enableScrambling();
+
+            StateMachine machine = new ProverStateMachine();
+            machine.initialize(game.getRules());
+            MachineState initialState = machine.getInitialState();
+            match.appendState(initialState.getContents());
+            match.appendErrors(new ArrayList<>(Collections.nCopies(roles.size(), "")));
+            if (machine.isTerminal(initialState)) {
+                match.markCompleted(machine.getGoals(initialState));
+            }
+
+            active = new ActiveMatch(
+                matchKey,
+                matchId,
+                normalizedGameUrl,
+                game,
+                machine,
+                match,
+                roleNames,
+                playerNames,
+                playerUrls,
+                isHuman,
+                isRandom,
+                seatTokens
+            );
+            fillAutomaticMovesLocked(active);
+            activeMatches.put(matchKey, active);
+        } finally {
+            gdlPoolLock.readLock().unlock();
         }
 
-        int startClock = clamp(req.startClock(), MIN_CLOCK_SECONDS, MAX_START_CLOCK_SECONDS);
-        int playClock = clamp(req.playClock(), MIN_CLOCK_SECONDS, MAX_PLAY_CLOCK_SECONDS);
-        String gameSlug = extractGameSlug(normalizedGameUrl);
-        String matchId = "tiltyard." + gameSlug + "." + System.currentTimeMillis();
-        String matchKey = CryptoTokens.generateToken(16);
-
-        Match match = new Match(
-            matchId,
-            Math.max(-1, req.previewClock()),
-            startClock,
-            playClock,
-            game,
-            req.tournamentName() == null ? "tiltyard_requested" : req.tournamentName()
-        );
-        match.setPlayerNamesFromHost(playerNames);
-        match.setWhichPlayersAreHuman(isHuman);
-        keyProvider.getKeyPair().ifPresent(match::setCryptographicKeys);
-        match.enableScrambling();
-
-        StateMachine machine = new ProverStateMachine();
-        machine.initialize(game.getRules());
-        MachineState initialState = machine.getInitialState();
-        match.appendState(initialState.getContents());
-        match.appendErrors(new ArrayList<>(Collections.nCopies(roles.size(), "")));
-        if (machine.isTerminal(initialState)) {
-            match.markCompleted(machine.getGoals(initialState));
-        }
-
-        ActiveMatch active = new ActiveMatch(
-            matchKey,
-            matchId,
-            normalizedGameUrl,
-            game,
-            machine,
-            match,
-            roleNames,
-            playerNames,
-            playerUrls,
-            isHuman,
-            isRandom,
-            seatTokens
-        );
-        fillAutomaticMovesLocked(active);
-        activeMatches.put(matchKey, active);
+        String matchKey = active.matchKey;
+        String matchId = active.matchId;
 
         ObjectNode snapshot;
         boolean alreadyTerminal;
@@ -343,6 +387,10 @@ public final class DirectMatchHost {
     public MoveResult submitHumanMove(String matchKey, int playerIndex, int forStep, String moveTerm, String seatToken) {
         ActiveMatch active = activeMatches.get(matchKey);
         if (active == null) {
+            FinishedMatchRecord finished = finishedSnapshots.get(matchKey);
+            if (finished != null) {
+                return new MoveResult(409, "Match is already finished.", finished.snapshot().deepCopy());
+            }
             return new MoveResult(404, "Match not found.", null);
         }
         ObjectNode snapshot;
@@ -371,6 +419,7 @@ public final class DirectMatchHost {
                 }
                 active.pendingMoves[playerIndex] = parsed.toString();
                 active.pendingErrors[playerIndex] = "";
+                active.lastActivityAtMs = System.currentTimeMillis();
             } catch (Exception e) {
                 return new MoveResult(400, "Could not parse move.", buildPublicSnapshotLocked(active));
             }
@@ -417,39 +466,54 @@ public final class DirectMatchHost {
 
     public Optional<ObjectNode> getMatchSnapshot(String matchKey) {
         ActiveMatch active = activeMatches.get(matchKey);
-        if (active == null) {
-            return Optional.empty();
+        if (active != null) {
+            synchronized (active) {
+                return Optional.of(buildPublicSnapshotLocked(active));
+            }
         }
-        synchronized (active) {
-            return Optional.of(buildPublicSnapshotLocked(active));
+        FinishedMatchRecord finished = finishedSnapshots.get(matchKey);
+        if (finished != null) {
+            return Optional.of(finished.snapshot().deepCopy());
         }
+        return Optional.empty();
     }
 
     public ArrayNode listMatches() {
         ArrayNode arr = MAPPER.createArrayNode();
+        Set<String> seen = new HashSet<>();
         for (ActiveMatch active : activeMatches.values()) {
             synchronized (active) {
-                ObjectNode summary = MAPPER.createObjectNode();
-                summary.put("matchKey", active.matchKey);
-                summary.put("matchId", active.matchId);
-                summary.put("gameMetaURL", active.gameMetaUrl);
-                summary.put("gameName", active.game.getName() != null ? active.game.getName() : extractGameSlug(active.gameMetaUrl));
-                summary.put("step", active.match.getMoveHistory().size());
-                summary.put("isCompleted", active.match.isCompleted());
-                summary.put("isAborted", active.aborted);
-                summary.put("createdAt", active.createdAt.toString());
-                var stateTimes = active.match.getStateTimeHistory();
-                long lastMoveAt = (stateTimes != null && !stateTimes.isEmpty() && stateTimes.get(stateTimes.size() - 1) != null)
-                    ? stateTimes.get(stateTimes.size() - 1).getTime()
-                    : active.createdAt.toEpochMilli();
-                summary.put("lastMoveAt", lastMoveAt);
-                summary.put("spectatorMatchKey", active.spectatorMatchKey);
-                ArrayNode players = summary.putArray("playerNames");
-                active.playerNames.forEach(players::add);
-                arr.add(summary);
+                seen.add(active.matchKey);
+                arr.add(buildMatchSummaryLocked(active));
+            }
+        }
+        for (Map.Entry<String, FinishedMatchRecord> entry : finishedSnapshots.entrySet()) {
+            if (seen.add(entry.getKey())) {
+                arr.add(entry.getValue().summary().deepCopy());
             }
         }
         return arr;
+    }
+
+    private ObjectNode buildMatchSummaryLocked(ActiveMatch active) {
+        ObjectNode summary = MAPPER.createObjectNode();
+        summary.put("matchKey", active.matchKey);
+        summary.put("matchId", active.matchId);
+        summary.put("gameMetaURL", active.gameMetaUrl);
+        summary.put("gameName", active.game.getName() != null ? active.game.getName() : extractGameSlug(active.gameMetaUrl));
+        summary.put("step", active.match.getMoveHistory().size());
+        summary.put("isCompleted", active.match.isCompleted());
+        summary.put("isAborted", active.aborted);
+        summary.put("createdAt", active.createdAt.toString());
+        var stateTimes = active.match.getStateTimeHistory();
+        long lastMoveAt = (stateTimes != null && !stateTimes.isEmpty() && stateTimes.get(stateTimes.size() - 1) != null)
+            ? stateTimes.get(stateTimes.size() - 1).getTime()
+            : active.createdAt.toEpochMilli();
+        summary.put("lastMoveAt", lastMoveAt);
+        summary.put("spectatorMatchKey", active.spectatorMatchKey);
+        ArrayNode players = summary.putArray("playerNames");
+        active.playerNames.forEach(players::add);
+        return summary;
     }
 
     public int activeMatchCount() {
@@ -530,6 +594,7 @@ public final class DirectMatchHost {
         CompletableFuture.allOf(startFutures.toArray(new CompletableFuture[0])).join();
         synchronized (active) {
             active.started = true;
+            active.lastActivityAtMs = System.currentTimeMillis();
         }
         publishAsync(active, false);
         requestBotMovesIfNeeded(active);
@@ -714,6 +779,7 @@ public final class DirectMatchHost {
             active.match.appendState(nextState.getContents());
             active.match.appendMoves2(moves);
             active.match.appendErrors(errors);
+            active.lastActivityAtMs = System.currentTimeMillis();
             if (active.machine.isTerminal(nextState)) {
                 active.match.markCompleted(active.machine.getGoals(nextState));
             } else if (active.match.getMoveHistory().size() >= MAX_MATCH_STEPS) {
@@ -903,6 +969,7 @@ public final class DirectMatchHost {
 
     private void notifyFinishedIfTerminal(ActiveMatch active) {
         MatchOutcome outcome = null;
+        FinishedMatchRecord archived = null;
         synchronized (active) {
             if (!active.match.isCompleted() && !active.aborted) {
                 return;
@@ -910,7 +977,18 @@ public final class DirectMatchHost {
             if (!active.outcomeNotified) {
                 active.outcomeNotified = true;
                 outcome = buildOutcomeLocked(active);
+                archived = new FinishedMatchRecord(
+                    buildPublicSnapshotLocked(active),
+                    buildMatchSummaryLocked(active),
+                    Instant.now()
+                );
             }
+        }
+        if (archived != null) {
+            finishedSnapshots.put(active.matchKey, archived);
+            activeMatches.remove(active.matchKey, active);
+            evictOldFinishedSnapshots();
+            maybeDrainGdlPool();
         }
         if (outcome != null) {
             active.finishedFuture.complete(outcome);
@@ -1050,12 +1128,126 @@ public final class DirectMatchHost {
         return candidate;
     }
 
-    private void evictOldCompletedMatches() {
-        Instant cutoff = Instant.now().minusSeconds(3600);
-        activeMatches.entrySet().removeIf(entry -> {
-            ActiveMatch m = entry.getValue();
-            return (m.match.isCompleted() || m.aborted) && m.createdAt.isBefore(cutoff);
-        });
+    void reapIdleAndExpiredMatches() {
+        reapIdleMatches();
+        evictOldFinishedSnapshots();
+    }
+
+    int reapIdleMatches() {
+        if (idleMatchTimeout.isZero() || idleMatchTimeout.isNegative()) {
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        long timeoutMs = idleMatchTimeout.toMillis();
+        List<ActiveMatch> idle = new ArrayList<>();
+        for (ActiveMatch active : activeMatches.values()) {
+            synchronized (active) {
+                if (!active.match.isCompleted() && !active.aborted && (now - active.lastActivityAtMs) >= timeoutMs) {
+                    idle.add(active);
+                }
+            }
+        }
+        int reaped = 0;
+        for (ActiveMatch active : idle) {
+            long idleSeconds;
+            ObjectNode snapshot = null;
+            synchronized (active) {
+                if (active.match.isCompleted() || active.aborted) {
+                    continue;
+                }
+                idleSeconds = Math.max(0L, (System.currentTimeMillis() - active.lastActivityAtMs) / 1000L);
+                active.aborted = true;
+                active.match.markAborted();
+                snapshot = buildPublicSnapshotLocked(active);
+            }
+            LOG.info("Auto-aborting idle match {} after {}s of inactivity", active.matchId, idleSeconds);
+            sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+            if (active.hasComputerPlayers()) {
+                sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
+            }
+            publishNow(active);
+            notifyFinishedIfTerminal(active);
+            reaped++;
+        }
+        return reaped;
+    }
+
+    public void shutdownGracefully(Duration timeout) {
+        reaper.shutdownNow();
+        List<ActiveMatch> toAbort = new ArrayList<>();
+        for (ActiveMatch active : activeMatches.values()) {
+            synchronized (active) {
+                if (!active.match.isCompleted() && !active.aborted) {
+                    toAbort.add(active);
+                }
+            }
+        }
+        if (toAbort.isEmpty()) {
+            return;
+        }
+        LOG.info("Graceful shutdown: aborting {} active match(es)", toAbort.size());
+        List<CompletableFuture<Void>> futures = new ArrayList<>(toAbort.size());
+        for (ActiveMatch active : toAbort) {
+            futures.add(CompletableFuture.runAsync(() -> {
+                ObjectNode snapshot;
+                synchronized (active) {
+                    if (active.match.isCompleted() || active.aborted) {
+                        return;
+                    }
+                    active.aborted = true;
+                    active.match.markAborted();
+                    snapshot = buildPublicSnapshotLocked(active);
+                }
+                sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+                if (active.hasComputerPlayers()) {
+                    sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
+                }
+                publishNow(active);
+                notifyFinishedIfTerminal(active);
+            }, executor));
+        }
+        try {
+            long waitMs = timeout == null ? 5_000L : Math.max(100L, timeout.toMillis());
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(waitMs, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LOG.warn("Graceful shutdown timed out or interrupted: {}", e.getMessage());
+        }
+    }
+
+    private void evictOldFinishedSnapshots() {
+        Instant cutoff = Instant.now().minus(FINISHED_SNAPSHOT_TTL);
+        finishedSnapshots.entrySet().removeIf(entry -> entry.getValue().finishedAt().isBefore(cutoff));
+        if (finishedSnapshots.size() > MAX_FINISHED_SNAPSHOTS) {
+            List<Map.Entry<String, FinishedMatchRecord>> entries = new ArrayList<>(finishedSnapshots.entrySet());
+            entries.sort((a, b) -> a.getValue().finishedAt().compareTo(b.getValue().finishedAt()));
+            int excess = entries.size() - MAX_FINISHED_SNAPSHOTS;
+            for (int i = 0; i < excess; i++) {
+                finishedSnapshots.remove(entries.get(i).getKey());
+            }
+        }
+    }
+
+    private void maybeDrainGdlPool() {
+        if (!activeMatches.isEmpty()) {
+            return;
+        }
+        if (completedSinceDrain.incrementAndGet() < MATCHES_BETWEEN_POOL_DRAINS) {
+            return;
+        }
+        if (gdlPoolLock.writeLock().tryLock()) {
+            try {
+                if (activeMatches.isEmpty()) {
+                    GdlPool.drainPool();
+                    completedSinceDrain.set(0);
+                    LOG.info("Drained GdlPool while no matches are active.");
+                }
+            } finally {
+                gdlPoolLock.writeLock().unlock();
+            }
+        }
     }
 
     private static String extractGameSlug(String gameUrl) {
