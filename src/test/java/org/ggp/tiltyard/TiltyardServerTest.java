@@ -233,6 +233,7 @@ class TiltyardServerTest {
         assertTrue(p.isOwnedBy("other-uid", "OWNER@Example.com", true, false));
         assertFalse(p.isOwnedBy("other-uid", "owner@example.com", false, false));
         assertTrue(p.isOwnedBy("admin-uid", "admin@example.com", true, true));
+        assertFalse(p.isPersonallyOwnedBy("admin-uid", "admin@example.com", true));
     }
 
     @Test
@@ -522,8 +523,78 @@ class TiltyardServerTest {
         JsonNode createdJson = MAPPER.readTree(created.body());
         assertEquals("NewUserBot", createdJson.path("name").asText());
         assertTrue(createdJson.path("isOwner").asBoolean());
+        assertTrue(createdJson.path("canManage").asBoolean());
         assertTrue(createdJson.path("isRegisteredForTourney").asBoolean());
         assertEquals("GDLv2", createdJson.path("gdlVersion").asText());
+    }
+
+    @Test
+    void adminOnlyMarksPersonallyOwnedPlayersAsOwnerWhileRetainingManageAccess() throws Exception {
+        store.savePlayer(new PlayerRecord(
+            "AdminBot", "http://example.com:9148/", true, true, false,
+            "GDLv1", "", "https://example.com", "", "", "US",
+            "available", "", "", 0, 0, "", "", "",
+            Set.of("admin@example.com"), Set.of("uid-admin")
+        ));
+
+        // Admin sees isOwner=false, canManage=true, and private URL on SampleBot;
+        // isOwner=true, canManage=true, and private URL on AdminBot.
+        JsonNode adminList = MAPPER.readTree(getAuthed("/data/players/", "Bearer token-admin").body());
+        assertFalse(adminList.path("SampleBot").path("isOwner").asBoolean());
+        assertTrue(adminList.path("SampleBot").path("canManage").asBoolean());
+        assertEquals("http://example.com:9147/", adminList.path("SampleBot").path("theURL").asText());
+        assertTrue(adminList.path("AdminBot").path("isOwner").asBoolean());
+        assertTrue(adminList.path("AdminBot").path("canManage").asBoolean());
+        assertEquals("http://example.com:9148/", adminList.path("AdminBot").path("theURL").asText());
+
+        // Single-player endpoint matches list semantics
+        JsonNode adminSample = MAPPER.readTree(getAuthed("/data/players/SampleBot", "Bearer token-admin").body());
+        assertFalse(adminSample.path("isOwner").asBoolean());
+        assertTrue(adminSample.path("canManage").asBoolean());
+        assertEquals("http://example.com:9147/", adminSample.path("theURL").asText());
+        JsonNode adminOwn = MAPPER.readTree(getAuthed("/data/players/AdminBot", "Bearer token-admin").body());
+        assertTrue(adminOwn.path("isOwner").asBoolean());
+        assertTrue(adminOwn.path("canManage").asBoolean());
+        assertEquals("http://example.com:9148/", adminOwn.path("theURL").asText());
+
+        // Regular owner sees isOwner=true, canManage=true on SampleBot;
+        // isOwner=false, canManage=false, and no theURL on AdminBot.
+        JsonNode ownerList = MAPPER.readTree(getAuthed("/data/players/", "Bearer token-owner").body());
+        assertTrue(ownerList.path("SampleBot").path("isOwner").asBoolean());
+        assertTrue(ownerList.path("SampleBot").path("canManage").asBoolean());
+        assertFalse(ownerList.path("AdminBot").path("isOwner").asBoolean());
+        assertFalse(ownerList.path("AdminBot").path("canManage").asBoolean());
+        assertFalse(ownerList.path("AdminBot").has("theURL"));
+
+        // Admin editing SampleBot does not add admin to SampleBot's personal owners
+        HttpResponse<String> edited = postJsonAuthed(
+            "/data/updatePlayer",
+            "{\"name\":\"SampleBot\",\"theURL\":\"http://example.com:9147/\",\"isEnabled\":false,\"isPingable\":true,\"gdlVersion\":\"GDLv1\"}",
+            "Bearer token-admin"
+        );
+        assertEquals(200, edited.statusCode());
+        JsonNode editedJson = MAPPER.readTree(edited.body());
+        assertFalse(editedJson.path("isOwner").asBoolean());
+        assertTrue(editedJson.path("canManage").asBoolean());
+        PlayerRecord sampleAfter = store.getPlayer("SampleBot").orElseThrow();
+        assertFalse(sampleAfter.ownerEmails().contains("admin@example.com"));
+        assertFalse(sampleAfter.ownerLocalIds().contains("uid-admin"));
+        assertTrue(sampleAfter.ownerEmails().contains("owner@example.com"));
+        assertTrue(sampleAfter.ownerLocalIds().contains("uid-1"));
+
+        // Admin creating a new player becomes its personal owner
+        HttpResponse<String> adminCreated = postJsonAuthed(
+            "/data/updatePlayer",
+            "{\"name\":\"AdminCreatedBot\",\"theURL\":\"https://example.org/adminbot\",\"isEnabled\":false,\"isPingable\":true,\"gdlVersion\":\"GDLv2\"}",
+            "Bearer token-admin"
+        );
+        assertEquals(200, adminCreated.statusCode());
+        JsonNode adminCreatedJson = MAPPER.readTree(adminCreated.body());
+        assertTrue(adminCreatedJson.path("isOwner").asBoolean());
+        assertTrue(adminCreatedJson.path("canManage").asBoolean());
+        PlayerRecord createdAfter = store.getPlayer("AdminCreatedBot").orElseThrow();
+        assertTrue(createdAfter.ownerEmails().contains("admin@example.com"));
+        assertTrue(createdAfter.ownerLocalIds().contains("uid-admin"));
     }
 
     @Test

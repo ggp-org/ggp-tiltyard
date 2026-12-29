@@ -130,22 +130,23 @@ public record PlayerRecord(
         );
     }
 
-    public boolean isOwnedBy(String uid, String email, boolean emailVerified, boolean admin) {
-        if (admin) {
-            return true;
-        }
+    public boolean isPersonallyOwnedBy(String uid, String email, boolean emailVerified) {
         if (uid != null && !uid.isBlank() && ownerLocalIds.contains(uid)) {
             return true;
         }
         if (emailVerified && email != null && !email.isBlank()) {
-            String normalized = email.trim().toLowerCase();
+            String normalized = email.trim().toLowerCase(Locale.ROOT);
             for (String ownerEmail : ownerEmails) {
-                if (ownerEmail != null && ownerEmail.trim().toLowerCase().equals(normalized)) {
+                if (ownerEmail != null && ownerEmail.trim().toLowerCase(Locale.ROOT).equals(normalized)) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    public boolean isOwnedBy(String uid, String email, boolean emailVerified, boolean admin) {
+        return admin || isPersonallyOwnedBy(uid, email, emailVerified);
     }
 
     private static String normalizeImageUrl(String url) {

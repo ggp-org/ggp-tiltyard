@@ -422,8 +422,7 @@ public final class TiltyardServer {
         Optional<FirebaseTokenVerifier.VerifiedUser> userOpt = verifyOptionalUser(ctx);
         ObjectNode out = MAPPER.createObjectNode();
         for (PlayerRecord p : store.listPlayers()) {
-            boolean isOwner = isOwner(p, userOpt);
-            out.set(p.name(), playerToJson(p, isOwner));
+            out.set(p.name(), playerToJson(p, isPersonalOwner(p, userOpt), canManage(p, userOpt)));
         }
         ctx.header(
             "Cache-Control",
@@ -442,12 +441,13 @@ public final class TiltyardServer {
             return;
         }
         Optional<FirebaseTokenVerifier.VerifiedUser> userOpt = verifyOptionalUser(ctx);
-        boolean isOwner = isOwner(playerOpt.get(), userOpt);
+        PlayerRecord player = playerOpt.get();
         ctx.header(
             "Cache-Control",
             userOpt.isPresent() ? "private, no-store" : "public, max-age=30, s-maxage=60, stale-while-revalidate=300"
         );
-        ctx.contentType("application/json; charset=utf-8").result(playerToJson(playerOpt.get(), isOwner).toString());
+        ctx.contentType("application/json; charset=utf-8")
+            .result(playerToJson(player, isPersonalOwner(player, userOpt), canManage(player, userOpt)).toString());
     }
 
     private void handleGetIdenticon(Context ctx) {
@@ -532,6 +532,9 @@ public final class TiltyardServer {
             String imageThumb = "";
             String avatarObjectKey = "";
             long lastActiveAt = 0L;
+            boolean isNewPlayer = existingOpt.isEmpty();
+            boolean alreadyPersonalOwner = existingOpt.isPresent()
+                && existingOpt.get().isPersonallyOwnedBy(user.uid(), user.email(), user.emailVerified());
             if (existingOpt.isPresent()) {
                 PlayerRecord old = existingOpt.get();
                 ownerEmails.addAll(old.ownerEmails());
@@ -541,10 +544,12 @@ public final class TiltyardServer {
                 avatarObjectKey = old.avatarObjectKey();
                 lastActiveAt = old.lastActiveAt();
             }
-            if (user.email() != null && !user.email().isBlank()) {
-                ownerEmails.add(user.email().trim().toLowerCase(Locale.ROOT));
+            if (isNewPlayer || alreadyPersonalOwner) {
+                if (user.email() != null && !user.email().isBlank()) {
+                    ownerEmails.add(user.email().trim().toLowerCase(Locale.ROOT));
+                }
+                ownerLocalIds.add(user.uid());
             }
-            ownerLocalIds.add(user.uid());
 
             boolean enabled = body.path("isEnabled").asBoolean(false);
             boolean pingable = body.path("isPingable").asBoolean(true);
@@ -607,7 +612,8 @@ public final class TiltyardServer {
                 lastActiveAt
             );
             store.savePlayer(updated);
-            ctx.contentType("application/json; charset=utf-8").result(playerToJson(updated, true).toString());
+            ctx.contentType("application/json; charset=utf-8")
+                .result(playerToJson(updated, updated.isPersonallyOwnedBy(user.uid(), user.email(), user.emailVerified()), true).toString());
         } catch (SsrfSafeHttpClient.SsrfBlockedException e) {
             ctx.status(400).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"Player URL is not permitted.\"}");
@@ -656,7 +662,8 @@ public final class TiltyardServer {
         }
 
         TiltyardScheduler.PingOutcome outcome = scheduler.pingAndPersistPlayer(old, false);
-        ctx.contentType("application/json; charset=utf-8").result(playerToJson(outcome.updated(), true).toString());
+        ctx.contentType("application/json; charset=utf-8")
+            .result(playerToJson(outcome.updated(), outcome.updated().isPersonallyOwnedBy(user.uid(), user.email(), user.emailVerified()), true).toString());
     }
 
     private void handleUploadPlayerImage(Context ctx) {
@@ -720,7 +727,8 @@ public final class TiltyardServer {
             old.ownerEmails(), old.ownerLocalIds(), old.lastActiveAt()
         );
         store.savePlayer(updated);
-        ctx.contentType("application/json; charset=utf-8").result(playerToJson(updated, true).toString());
+        ctx.contentType("application/json; charset=utf-8")
+            .result(playerToJson(updated, updated.isPersonallyOwnedBy(user.uid(), user.email(), user.emailVerified()), true).toString());
     }
 
     private void handleListTournaments(Context ctx) {
@@ -1383,11 +1391,15 @@ public final class TiltyardServer {
         return userOpt;
     }
 
-    private static boolean isOwner(PlayerRecord p, Optional<FirebaseTokenVerifier.VerifiedUser> userOpt) {
+    private static boolean isPersonalOwner(PlayerRecord p, Optional<FirebaseTokenVerifier.VerifiedUser> userOpt) {
+        return userOpt.map(u -> p.isPersonallyOwnedBy(u.uid(), u.email(), u.emailVerified())).orElse(false);
+    }
+
+    private static boolean canManage(PlayerRecord p, Optional<FirebaseTokenVerifier.VerifiedUser> userOpt) {
         return userOpt.map(u -> p.isOwnedBy(u.uid(), u.email(), u.emailVerified(), u.admin())).orElse(false);
     }
 
-    private ObjectNode playerToJson(PlayerRecord p, boolean includePrivate) {
+    private ObjectNode playerToJson(PlayerRecord p, boolean isOwner, boolean canManage) {
         ObjectNode node = MAPPER.createObjectNode();
         long now = System.currentTimeMillis();
         node.put("name", p.name());
@@ -1403,8 +1415,9 @@ public final class TiltyardServer {
         node.put("activityState", p.activityState(now));
         node.put("imageURL", p.effectiveLargeImageUrl());
         node.put("thumbURL", p.effectiveThumbImageUrl());
-        node.put("isOwner", includePrivate);
-        if (includePrivate) {
+        node.put("isOwner", isOwner);
+        node.put("canManage", canManage);
+        if (canManage) {
             node.put("visibleEmail", p.visibleEmail());
             node.put("theURL", p.url());
             node.put("countryCode", p.countryCode());

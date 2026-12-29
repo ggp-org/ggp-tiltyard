@@ -76,6 +76,7 @@ interface PlayerInfo {
   imageURL: string;
   thumbURL: string;
   isOwner: boolean;
+  canManage?: boolean;
   theURL?: string;
   countryCode?: string;
   infoError?: string;
@@ -1630,14 +1631,14 @@ export function App() {
                   </a>
                 </p>
               )}
-              {selectedPlayer.isOwner && selectedPlayer.visibleEmail && (
+              {(selectedPlayer.canManage ?? selectedPlayer.isOwner) && selectedPlayer.visibleEmail && (
                 <p>Contact: {selectedPlayer.visibleEmail}</p>
               )}
 
-              {selectedPlayer.isOwner && (
+              {(selectedPlayer.canManage ?? selectedPlayer.isOwner) && (
                 <div className="ty-admin-section">
                   <h4 style={{ margin: '0 0 0.6rem' }}>
-                    {auth.user?.isAdmin ? 'Player Controls (Owner / Admin)' : 'Owner Controls'}
+                    {selectedPlayer.isOwner ? 'Owner Controls' : 'Admin Controls'}
                   </h4>
                   <div className="ty-row-actions" style={{ marginBottom: '0.75rem' }}>
                     <button
