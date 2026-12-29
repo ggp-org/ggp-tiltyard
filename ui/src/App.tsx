@@ -15,6 +15,7 @@ import {
   isRealPlayerName,
   peekCachedJson,
   renderGameState,
+  resolveTiltyardAvatarUrl,
   useGgpAuth,
   usePlayerActivityMap,
   type PlayerActivityStatus,
@@ -1589,7 +1590,7 @@ export function App() {
                   />
                   <img
                     className="ty-avatar"
-                    src={selectedPlayer.imageURL}
+                    src={resolveTiltyardAvatarUrl(selectedPlayer.imageURL, selectedPlayer.name) ?? selectedPlayer.imageURL}
                     alt=""
                     onError={(e) => {
                       const fallback = `/api/players/${encodeURIComponent(selectedPlayer.name)}/avatar.svg`;
@@ -1896,7 +1897,11 @@ export function App() {
                       />
                       <img
                         className="ty-avatar"
-                        src={p.thumbURL}
+                        src={
+                          resolveTiltyardAvatarUrl(p.thumbURL || p.imageURL, p.name, {
+                            upgradeThumbSize: true
+                          }) ?? p.thumbURL
+                        }
                         alt=""
                         loading="lazy"
                         onError={(e) => {

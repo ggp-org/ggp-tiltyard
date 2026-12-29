@@ -148,16 +148,24 @@ public record PlayerRecord(
         return false;
     }
 
+    private static String normalizeImageUrl(String url) {
+        String trimmed = url.trim();
+        if (trimmed.regionMatches(true, 0, "http://", 0, 7)) {
+            return "https://" + trimmed.substring(7);
+        }
+        return trimmed;
+    }
+
     public String effectiveLargeImageUrl() {
         if (imageLargeUrl != null && !imageLargeUrl.isBlank()) {
-            return imageLargeUrl;
+            return normalizeImageUrl(imageLargeUrl);
         }
         return "/api/players/" + name + "/avatar.svg";
     }
 
     public String effectiveThumbImageUrl() {
         if (imageThumbUrl != null && !imageThumbUrl.isBlank()) {
-            return imageThumbUrl;
+            return normalizeImageUrl(imageThumbUrl);
         }
         return "/api/players/" + name + "/avatar.svg";
     }
