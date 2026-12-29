@@ -41,6 +41,7 @@ import org.ggp.base.util.statemachine.StateMachine;
 import org.ggp.base.util.statemachine.implementation.prover.ProverStateMachine;
 import org.ggp.cloud.http.SsrfSafeHttpClient;
 import org.ggp.cloud.security.CryptoTokens;
+import org.ggp.cloud.security.MatchSignatures;
 import org.ggp.cloud.sse.SseBroadcaster;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -327,7 +328,6 @@ public final class DirectMatchHost {
             );
             match.setPlayerNamesFromHost(playerNames);
             match.setWhichPlayersAreHuman(isHuman);
-            keyProvider.getKeyPair().ifPresent(match::setCryptographicKeys);
             match.enableScrambling();
 
             StateMachine machine = new ProverStateMachine();
@@ -907,6 +907,13 @@ public final class DirectMatchHost {
                 synchronized (active) {
                     payload = active.match.toJSON();
                     payloadTerminal = active.match.isCompleted() || active.aborted;
+                }
+                var keyPairOpt = keyProvider.getKeyPair();
+                if (keyPairOpt.isPresent()) {
+                    var pair = keyPairOpt.get();
+                    external.JSON.JSONObject signable = new external.JSON.JSONObject(payload);
+                    MatchSignatures.signJson(signable, pair.thePublicKey, pair.thePrivateKey);
+                    payload = signable.toString();
                 }
                 String form = "AUTH=" + URLEncoder.encode(active.spectatorAuthToken, StandardCharsets.UTF_8)
                     + "&DATA=" + URLEncoder.encode(payload, StandardCharsets.UTF_8);

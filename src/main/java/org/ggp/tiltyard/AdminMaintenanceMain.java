@@ -11,7 +11,9 @@ import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import org.ggp.base.util.crypto.BaseCryptography.EncodedKeyPair;
+import org.ggp.base.util.crypto.SignableJSON;
 import org.ggp.cloud.datastore.DatastoreClients;
+import org.ggp.cloud.security.MatchSignatures;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,6 +26,8 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code pause-scheduler} — sets {@code SchedulerConfig.isDrained = true}</li>
  *   <li>{@code migrate-signing-key} — copies {@code StoredCryptoKeys/Tiltyard} to Secret Manager
  *       and prints ONLY the public key SHA-1 host ID</li>
+ *   <li>{@code delete-datastore-signing-key} — verifies Secret Manager key round-trips A0 and A1
+ *       signatures and matches the expected host ID before deleting {@code StoredCryptoKeys/Tiltyard}</li>
  * </ul>
  */
 public final class AdminMaintenanceMain {
@@ -33,7 +37,7 @@ public final class AdminMaintenanceMain {
 
     public static void main(String[] args) {
         if (args.length == 0) {
-            LOG.error("Usage: AdminMaintenanceMain <pause-scheduler|migrate-signing-key>");
+            LOG.error("Usage: AdminMaintenanceMain <pause-scheduler|migrate-signing-key|delete-datastore-signing-key>");
             System.exit(2);
         }
         TiltyardConfig config = TiltyardConfig.fromEnv();
@@ -41,6 +45,7 @@ public final class AdminMaintenanceMain {
         switch (args[0]) {
             case "pause-scheduler" -> pauseScheduler(datastore);
             case "migrate-signing-key" -> migrateSigningKey(datastore, config.projectId());
+            case "delete-datastore-signing-key" -> deleteDatastoreSigningKey(datastore, config);
             default -> {
                 LOG.error("Unknown subcommand: {}", args[0]);
                 System.exit(2);
@@ -91,5 +96,67 @@ public final class AdminMaintenanceMain {
             LOG.error("Failed writing secret version: {}", e.getClass().getSimpleName());
             System.exit(1);
         }
+    }
+
+    private static void deleteDatastoreSigningKey(Datastore datastore, TiltyardConfig config) {
+        SigningKeyProvider secretOnly = new SigningKeyProvider(config.signingSecretName(), null, false);
+        Optional<EncodedKeyPair> pairOpt = secretOnly.getKeyPair();
+        if (pairOpt.isEmpty() || !"secret-manager".equals(secretOnly.getSource())) {
+            LOG.error("Secret Manager signing key unavailable (source={}); aborting Datastore delete.",
+                secretOnly.getSource());
+            System.exit(1);
+        }
+        EncodedKeyPair pair = pairOpt.get();
+        String hostId = secretOnly.getHostId();
+        if (!TiltyardConfig.EXPECTED_TILTYARD_HOST_ID.equals(hostId)) {
+            LOG.error("Secret Manager hostId {} != expected {}; aborting Datastore delete.",
+                hostId, TiltyardConfig.EXPECTED_TILTYARD_HOST_ID);
+            System.exit(1);
+        }
+        try {
+            external.JSON.JSONObject a1 = new external.JSON.JSONObject().put("matchId", "preflight.a1");
+            MatchSignatures.signJson(a1, pair.thePublicKey, pair.thePrivateKey);
+            if (!MatchSignatures.verifySignedJson(a1)) {
+                throw new IllegalStateException("A1 round-trip verification returned false");
+            }
+            external.JSON.JSONObject a0 = new external.JSON.JSONObject().put("matchId", "preflight.a0");
+            SignableJSON.signJSON(a0, pair.thePublicKey, pair.thePrivateKey);
+            if (!MatchSignatures.verifySignedJson(a0)) {
+                throw new IllegalStateException("A0 round-trip verification returned false");
+            }
+        } catch (Exception e) {
+            LOG.error("Secret Manager signing key round-trip failed ({}); aborting Datastore delete.",
+                e.getClass().getSimpleName());
+            System.exit(1);
+        }
+        LOG.info("Verified Secret Manager signing key round-trip (A0 & A1) for hostId={}", hostId);
+
+        Key key = datastore.newKeyFactory()
+            .setKind(SigningKeyProvider.DATASTORE_KIND)
+            .newKey(SigningKeyProvider.KEY_NAME);
+        Entity entity = datastore.get(key);
+        if (entity == null) {
+            LOG.info("StoredCryptoKeys/Tiltyard is already absent in Datastore.");
+            return;
+        }
+        Optional<String> rawOpt = DatastoreClients.getString(entity, "theCryptoKeys");
+        if (rawOpt.isPresent() && !rawOpt.get().isBlank()) {
+            try {
+                EncodedKeyPair dsPair = new EncodedKeyPair(rawOpt.get());
+                String dsHostId = SigningKeyProvider.computeHostId(dsPair);
+                if (!TiltyardConfig.EXPECTED_TILTYARD_HOST_ID.equals(dsHostId)) {
+                    LOG.error("Datastore StoredCryptoKeys/Tiltyard hostId {} != expected {}; aborting delete.",
+                        dsHostId, TiltyardConfig.EXPECTED_TILTYARD_HOST_ID);
+                    System.exit(1);
+                }
+            } catch (Exception e) {
+                LOG.error("Datastore StoredCryptoKeys/Tiltyard failed parsing ({}); aborting delete.",
+                    e.getClass().getSimpleName());
+                System.exit(1);
+            }
+        }
+        datastore.delete(key);
+        LOG.info("Deleted legacy StoredCryptoKeys/Tiltyard from Datastore after verifying Secret Manager copy (hostId={}).",
+            hostId);
     }
 }

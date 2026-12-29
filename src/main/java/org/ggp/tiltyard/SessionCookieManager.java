@@ -3,6 +3,8 @@ package org.ggp.tiltyard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.cloud.secretmanager.v1.AccessSecretVersionResponse;
+import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -11,7 +13,8 @@ import java.util.Base64;
 import java.util.Optional;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-import org.ggp.base.util.crypto.BaseCryptography.EncodedKeyPair;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Manages tamper-proof HMAC-SHA256 {@code __session} cookies on {@code tiltyard.ggp.org}
@@ -24,6 +27,7 @@ import org.ggp.base.util.crypto.BaseCryptography.EncodedKeyPair;
  * restricts delivery strictly to {@code tiltyard.ggp.org}.
  */
 public final class SessionCookieManager {
+    private static final Logger LOG = LoggerFactory.getLogger(SessionCookieManager.class);
     public static final String SESSION_COOKIE_NAME = "__session";
     public static final long SLIDING_TTL_SECONDS = 14L * 24L * 3600L; // 14 days
     public static final long MAX_LIFETIME_SECONDS = 90L * 24L * 3600L; // 90-day absolute cap
@@ -34,9 +38,11 @@ public final class SessionCookieManager {
     private static final byte[] DOMAIN_SEPARATION_LABEL =
         "ggp-web-sso-session-v1".getBytes(StandardCharsets.UTF_8);
 
-    private final SigningKeyProvider keyProvider;
+    private final String sessionSecretName;
+    private final byte[] explicitSecretBytes;
     private final byte[] fallbackRandomKey;
     private volatile byte[] cachedHmacKey;
+    private volatile String cachedKeySource = "none";
 
     public record SessionClaims(
         String sessionId,
@@ -51,10 +57,24 @@ public final class SessionCookieManager {
         long expiresAtEpochSeconds
     ) {}
 
-    public SessionCookieManager(SigningKeyProvider keyProvider) {
-        this.keyProvider = keyProvider;
+    public SessionCookieManager(String sessionSecretName) {
+        this(sessionSecretName, null);
+    }
+
+    public static SessionCookieManager forTests(byte[] secretBytes) {
+        return new SessionCookieManager("", secretBytes == null ? null : secretBytes.clone());
+    }
+
+    private SessionCookieManager(String sessionSecretName, byte[] explicitSecretBytes) {
+        this.sessionSecretName = sessionSecretName == null ? "" : sessionSecretName.trim();
+        this.explicitSecretBytes = explicitSecretBytes;
         this.fallbackRandomKey = new byte[32];
         RNG.nextBytes(this.fallbackRandomKey);
+    }
+
+    public String getKeySource() {
+        resolveHmacKey();
+        return cachedKeySource;
     }
 
     public String issueCookieValue(
@@ -255,19 +275,42 @@ public final class SessionCookieManager {
                 return cachedHmacKey;
             }
             byte[] ikm = null;
-            if (keyProvider != null) {
-                Optional<EncodedKeyPair> pairOpt = keyProvider.getKeyPair();
-                if (pairOpt.isPresent()
-                    && pairOpt.get().thePrivateKey != null
-                    && !pairOpt.get().thePrivateKey.isBlank()) {
-                    ikm = pairOpt.get().thePrivateKey.getBytes(StandardCharsets.UTF_8);
+            String source = "ephemeral-fallback";
+            if (explicitSecretBytes != null && explicitSecretBytes.length > 0) {
+                ikm = explicitSecretBytes;
+                source = "test-secret";
+            } else if (!sessionSecretName.isBlank()) {
+                byte[] fromSecret = loadFromSecretManager();
+                if (fromSecret != null && fromSecret.length > 0) {
+                    ikm = fromSecret;
+                    source = "secret-manager";
                 }
             }
             if (ikm == null || ikm.length == 0) {
                 ikm = fallbackRandomKey;
+                source = "ephemeral-fallback";
+                if (!sessionSecretName.isBlank()) {
+                    LOG.warn("Session secret unavailable; using ephemeral random HMAC key (sessions will not persist across restarts).");
+                }
             }
             cachedHmacKey = hmacSha256(ikm, DOMAIN_SEPARATION_LABEL);
+            cachedKeySource = source;
             return cachedHmacKey;
+        }
+    }
+
+    private byte[] loadFromSecretManager() {
+        try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
+            AccessSecretVersionResponse response = client.accessSecretVersion(sessionSecretName);
+            String raw = response.getPayload().getData().toStringUtf8().trim();
+            if (raw.isEmpty()) {
+                LOG.warn("Session secret {} is empty.", sessionSecretName);
+                return null;
+            }
+            return raw.getBytes(StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            LOG.warn("Session secret lookup failed: {}", e.getClass().getSimpleName());
+            return null;
         }
     }
 

@@ -870,12 +870,21 @@ class TiltyardServerTest {
 
     @Test
     void sessionCookieSlides14DaysAndEnforces90DayAbsoluteCap() {
-        SessionCookieManager manager = new SessionCookieManager(SigningKeyProvider.forTests(null));
+        SessionCookieManager manager = SessionCookieManager.forTests(
+            "dedicated-test-session-secret-32bytes".getBytes(StandardCharsets.UTF_8)
+        );
+        assertEquals("test-secret", manager.getKeySource());
+        SessionCookieManager otherManager = SessionCookieManager.forTests(
+            "different-test-session-secret-32bytes".getBytes(StandardCharsets.UTF_8)
+        );
+        SessionCookieManager ephemeralManager = new SessionCookieManager("");
+        assertEquals("ephemeral-fallback", ephemeralManager.getKeySource());
         Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
 
         String initial = manager.issueCookieValue(
             "uid-1", "owner@example.com", true, "Sam", "https://example.com/p.png", "google.com", t0
         );
+        assertTrue(otherManager.verifyCookieValue(initial, t0).isEmpty());
         SessionCookieManager.SessionClaims c0 = manager.verifyCookieValue(initial, t0).orElseThrow();
         assertEquals(t0.getEpochSecond(), c0.authTimeEpochSeconds());
         assertEquals(t0.getEpochSecond() + SessionCookieManager.SLIDING_TTL_SECONDS, c0.expiresAtEpochSeconds());
@@ -1338,6 +1347,71 @@ class TiltyardServerTest {
         assertEquals("idle", unblocked.status());
         assertEquals("", leaseStore.leaseOwner);
         host.shutdownGracefully(java.time.Duration.ofSeconds(1));
+    }
+
+    @Test
+    void directMatchHostPublishesA1Sha256SignedMatchPayload() throws Exception {
+        var kp = org.ggp.base.util.crypto.BaseCryptography.generateKeys();
+        var captured = new java.util.concurrent.atomic.AtomicReference<String>();
+        var stubSpectator = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        stubSpectator.createContext("/", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            for (String part : body.split("&")) {
+                if (part.startsWith("DATA=")) {
+                    captured.set(java.net.URLDecoder.decode(part.substring(5), StandardCharsets.UTF_8));
+                }
+            }
+            byte[] ok = "signedkey123".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, ok.length);
+            exchange.getResponseBody().write(ok);
+            exchange.close();
+        });
+        stubSpectator.start();
+        try {
+            String stubUrl = "http://127.0.0.1:" + stubSpectator.getAddress().getPort() + "/";
+            String rulesheet = "(role xplayer)\n(init (cell 1 1 b))\n(legal xplayer (mark 1 1))\n(next (cell 1 1 x))\n(terminal (true (cell 1 1 x)))\n(goal xplayer 100)\n";
+            var ephemeral = org.ggp.base.util.game.Game.createEphemeralGame(
+                org.ggp.base.util.game.Game.preprocessRulesheet(rulesheet)
+            );
+
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", stubUrl,
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static",
+                Set.of(), "", "", "", ""
+            );
+            DirectMatchHost host = new DirectMatchHost(
+                cfg, SigningKeyProvider.forTests(kp),
+                SsrfSafeHttpClient.forLoopbackTests(1024 * 1024),
+                new SseBroadcaster()
+            );
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest(
+                    "https://games.ggp.org/base/games/mini/v0/",
+                    List.of("human"),
+                    -1, 10, 10, "test"
+                ),
+                "https://games.ggp.org/base/games/mini/v0/",
+                ephemeral,
+                List.of()
+            );
+            host.submitHumanMove(started.matchKey(), 0, 0, "( mark 1 1 )", started.humanSeatTokens().get(0));
+
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (captured.get() == null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L);
+            }
+            String payload = captured.get();
+            assertTrue(payload != null && !payload.isBlank(), "Expected signed payload to be posted");
+            var obj = new external.JSON.JSONObject(payload);
+            assertTrue(obj.getString("matchHostSignature").startsWith("A1"));
+            assertEquals(kp.thePublicKey, obj.getString("matchHostPK"));
+            assertTrue(org.ggp.cloud.security.MatchSignatures.verifySignedJson(obj));
+            host.shutdownGracefully(java.time.Duration.ofSeconds(1));
+        } finally {
+            stubSpectator.stop(0);
+        }
     }
 
     private HttpResponse<String> get(String path) throws Exception {

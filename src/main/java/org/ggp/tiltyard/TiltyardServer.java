@@ -158,7 +158,7 @@ public final class TiltyardServer {
         this.oidcVerifier = oidcVerifier;
         this.readLimiter = new RateLimiter(config.readRateLimitPerMinute(), Duration.ofMinutes(1));
         this.writeLimiter = new RateLimiter(config.writeRateLimitPerMinute(), Duration.ofMinutes(1));
-        this.sessionCookies = new SessionCookieManager(keyProvider);
+        this.sessionCookies = new SessionCookieManager(config.sessionSecretName());
         this.staticRoot = Path.of(config.staticDir()).toAbsolutePath().normalize();
         this.scheduler = new TiltyardScheduler(
             config,
@@ -188,6 +188,7 @@ public final class TiltyardServer {
             out.put("status", "ok");
             out.put("service", "ggp-tiltyard");
             out.put("signingKeySource", keyProvider.getSource());
+            out.put("sessionKeySource", sessionCookies.getKeySource());
             out.put("hostId", keyProvider.getHostId());
             out.put("schedulerDrained", scheduler.isDrained());
             out.put("schedulerDrainedExceptTournament", scheduler.isDrainedExceptTournament());

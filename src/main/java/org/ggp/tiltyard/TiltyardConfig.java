@@ -30,13 +30,47 @@ public record TiltyardConfig(
     Set<String> adminEmails,
     String firebaseApiKey,
     String firebaseAuthDomain,
-    String firebaseAppId
+    String firebaseAppId,
+    String sessionSecretName
 ) {
     public static final String EXPECTED_TILTYARD_HOST_ID = "90bd08a7df7b8113a45f1e537c1853c3974006b2";
+
+    public TiltyardConfig(
+        int port,
+        String projectId,
+        String gameRepoUrl,
+        String matchesBaseUrl,
+        String databaseBaseUrl,
+        String avatarsBucket,
+        String signingSecretName,
+        boolean allowDatastoreKeyFallback,
+        String oidcAudience,
+        Set<String> oidcAllowedEmails,
+        boolean firebaseAuthEnabled,
+        int maxPlayersPerUser,
+        Set<String> allowedOrigins,
+        int readRateLimitPerMinute,
+        int writeRateLimitPerMinute,
+        int trustedProxyHops,
+        String staticDir,
+        Set<String> adminEmails,
+        String firebaseApiKey,
+        String firebaseAuthDomain,
+        String firebaseAppId
+    ) {
+        this(
+            port, projectId, gameRepoUrl, matchesBaseUrl, databaseBaseUrl, avatarsBucket,
+            signingSecretName, allowDatastoreKeyFallback, oidcAudience, oidcAllowedEmails,
+            firebaseAuthEnabled, maxPlayersPerUser, allowedOrigins, readRateLimitPerMinute,
+            writeRateLimitPerMinute, trustedProxyHops, staticDir, adminEmails,
+            firebaseApiKey, firebaseAuthDomain, firebaseAppId, ""
+        );
+    }
 
     public static TiltyardConfig fromEnv() {
         String projectId = envOrDefault("GOOGLE_CLOUD_PROJECT", "ggp-apollo-hrd");
         String defaultSecret = "projects/" + projectId + "/secrets/tiltyard-signing-key/versions/latest";
+        String defaultSessionSecret = "projects/" + projectId + "/secrets/tiltyard-session-secret/versions/latest";
         Set<String> defaultOrigins = new LinkedHashSet<>(Arrays.asList(
             "https://tiltyard.ggp.org",
             "https://www.ggp.org",
@@ -76,7 +110,7 @@ public record TiltyardConfig(
             stripTrailingSlash(envOrDefault("GGP_DATABASE_URL", "https://database.ggp.org")),
             envOrDefault("GGP_AVATARS_BUCKET", projectId + "-avatars"),
             envOrDefault("GGP_SIGNING_SECRET", defaultSecret),
-            Boolean.parseBoolean(envOrDefault("GGP_ALLOW_DATASTORE_KEY_FALLBACK", "true")),
+            Boolean.parseBoolean(envOrDefault("GGP_ALLOW_DATASTORE_KEY_FALLBACK", "false")),
             envOrDefault("GGP_OIDC_AUDIENCE", ""),
             oidcEmails,
             Boolean.parseBoolean(envOrDefault("GGP_FIREBASE_AUTH_ENABLED", "true")),
@@ -89,7 +123,8 @@ public record TiltyardConfig(
             adminEmails,
             envOrDefault("GGP_FIREBASE_API_KEY", ""),
             envOrDefault("GGP_FIREBASE_AUTH_DOMAIN", ""),
-            envOrDefault("GGP_FIREBASE_APP_ID", "")
+            envOrDefault("GGP_FIREBASE_APP_ID", ""),
+            envOrDefault("GGP_SESSION_SECRET", defaultSessionSecret)
         );
     }
 
