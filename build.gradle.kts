@@ -5,6 +5,13 @@ buildscript {
         ?.takeIf { it.isNotBlank() }
 
     repositories {
+        val localArMirror = file("${System.getProperty("user.home")}/.cache/ggp/ar-m2-mirror")
+        if (localArMirror.isDirectory) {
+            maven {
+                name = "localArMirror"
+                url = localArMirror.toURI()
+            }
+        }
         if (arToken != null) {
             maven {
                 name = "arMavenCentralCache"
@@ -49,6 +56,13 @@ val arToken: String? = providers.gradleProperty("artifactRegistryToken")
 
 repositories {
     mavenLocal()
+    val localArMirror = file("${System.getProperty("user.home")}/.cache/ggp/ar-m2-mirror")
+    if (localArMirror.isDirectory) {
+        maven {
+            name = "localArMirror"
+            url = localArMirror.toURI()
+        }
+    }
     if (arToken != null) {
         maven {
             name = "arGgpMaven"
