@@ -78,7 +78,8 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
             .set("imageThumbURL", nullToEmpty(p.imageThumbUrl()))
             .set("avatarObjectKey", nullToEmpty(p.avatarObjectKey()))
             .set("theOwnerEmails", toStringListValue(p.ownerEmails()))
-            .set("theOwnerLocalIds", toStringListValue(p.ownerLocalIds()));
+            .set("theOwnerLocalIds", toStringListValue(p.ownerLocalIds()))
+            .set("lastActiveAt", p.lastActiveAt());
         datastore.put(b.build());
     }
 
@@ -169,7 +170,8 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
             DatastoreClients.getStringOrDefault(e, "imageThumbURL", ""),
             DatastoreClients.getStringOrDefault(e, "avatarObjectKey", ""),
             Set.copyOf(ownerEmails),
-            Set.copyOf(ownerLocalIds)
+            Set.copyOf(ownerLocalIds),
+            DatastoreClients.getLongOrDefault(e, "lastActiveAt", 0L)
         );
     }
 

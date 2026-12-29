@@ -7,17 +7,24 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import org.ggp.base.server.request.RequestBuilder;
 import org.ggp.base.util.game.Game;
 import org.ggp.base.util.gdl.factory.GdlFactory;
@@ -48,6 +55,7 @@ public final class DirectMatchHost {
     private static final Logger LOG = LoggerFactory.getLogger(DirectMatchHost.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int MAX_ACTIVE_MATCHES = 200;
+    private static final int MAX_MATCH_STEPS = 200;
     private static final int MIN_CLOCK_SECONDS = 2;
     private static final int MAX_START_CLOCK_SECONDS = 120;
     private static final int MAX_PLAY_CLOCK_SECONDS = 60;
@@ -58,6 +66,7 @@ public final class DirectMatchHost {
     private final SseBroadcaster sseBroadcaster;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final ConcurrentHashMap<String, ActiveMatch> activeMatches = new ConcurrentHashMap<>();
+    private volatile Consumer<MatchOutcome> completionListener;
 
     public record StartMatchRequest(
         String gameUrl,
@@ -77,6 +86,19 @@ public final class DirectMatchHost {
 
     public record MoveResult(int statusCode, String message, ObjectNode snapshot) {}
 
+    public record MatchOutcome(
+        String matchKey,
+        String matchId,
+        String gameMetaUrl,
+        String spectatorMatchKey,
+        boolean completed,
+        boolean aborted,
+        List<String> playerNames,
+        List<Boolean> isComputerSeat,
+        List<Integer> legalMoveCounts,
+        int totalSteps
+    ) {}
+
     static final class ActiveMatch {
         final String matchKey;
         final String matchId;
@@ -94,10 +116,13 @@ public final class DirectMatchHost {
         final Object publishLock = new Object();
         final String[] pendingMoves;
         final String[] pendingErrors;
+        final int[] legalMoveCounts;
         final Instant createdAt;
+        final CompletableFuture<MatchOutcome> finishedFuture = new CompletableFuture<>();
         boolean started;
         boolean aborted;
         boolean advancing;
+        boolean outcomeNotified;
         volatile String spectatorMatchKey = "";
         volatile boolean finalPublished = false;
         volatile String lastPublishedError = "";
@@ -131,6 +156,7 @@ public final class DirectMatchHost {
             this.spectatorAuthToken = CryptoTokens.generateToken(16);
             this.pendingMoves = new String[roleNames.size()];
             this.pendingErrors = new String[roleNames.size()];
+            this.legalMoveCounts = new int[roleNames.size()];
             this.createdAt = Instant.now();
         }
 
@@ -167,6 +193,10 @@ public final class DirectMatchHost {
         this.keyProvider = keyProvider;
         this.httpClient = httpClient;
         this.sseBroadcaster = sseBroadcaster;
+    }
+
+    public void setCompletionListener(Consumer<MatchOutcome> completionListener) {
+        this.completionListener = completionListener;
     }
 
     public StartMatchResult startMatch(StartMatchRequest req, List<PlayerRecord> registeredPlayers) throws Exception {
@@ -229,15 +259,15 @@ public final class DirectMatchHost {
                 if (p == null || p.url().isBlank()) {
                     throw new IllegalArgumentException("Unknown or unconfigured Tiltyard player: " + name);
                 }
-                validateBotUrl(p.url());
+                String normalizedUrl = validateAndNormalizeBotUrl(p.url());
                 playerNames.add(p.name());
-                playerUrls.add(p.url());
+                playerUrls.add(normalizedUrl);
                 isHuman.add(false);
                 isRandom.add(false);
             } else {
-                validateBotUrl(code);
+                String normalizedUrl = validateAndNormalizeBotUrl(code);
                 playerNames.add("RemoteBot");
-                playerUrls.add(code);
+                playerUrls.add(normalizedUrl);
                 isHuman.add(false);
                 isRandom.add(false);
             }
@@ -289,20 +319,22 @@ public final class DirectMatchHost {
         activeMatches.put(matchKey, active);
 
         ObjectNode snapshot;
+        boolean alreadyTerminal;
         synchronized (active) {
             // Advance immediately if no human or robot moves are needed on turn 0
             while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
                 advanceLocked(active);
             }
             snapshot = buildPublicSnapshotLocked(active);
+            alreadyTerminal = active.match.isCompleted() || active.aborted;
         }
         sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
 
-        if (active.hasComputerPlayers() && !active.match.isCompleted()) {
+        if (active.hasComputerPlayers() && !alreadyTerminal) {
             executor.submit(() -> runStartAndBotLoop(active));
         } else {
             active.started = true;
-            publishAsync(active);
+            publishAsync(active, alreadyTerminal);
         }
 
         return new StartMatchResult(matchKey, matchId, Collections.unmodifiableMap(new HashMap<>(seatTokens)), snapshot);
@@ -314,6 +346,7 @@ public final class DirectMatchHost {
             return new MoveResult(404, "Match not found.", null);
         }
         ObjectNode snapshot;
+        boolean terminal;
         synchronized (active) {
             if (active.aborted || active.match.isCompleted()) {
                 return new MoveResult(409, "Match is already finished.", buildPublicSnapshotLocked(active));
@@ -346,10 +379,11 @@ public final class DirectMatchHost {
                 advanceLocked(active);
             }
             snapshot = buildPublicSnapshotLocked(active);
+            terminal = active.match.isCompleted() || active.aborted;
         }
         sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
-        publishAsync(active);
-        if (active.hasComputerPlayers() && !active.match.isCompleted() && !active.aborted) {
+        publishAsync(active, terminal);
+        if (active.hasComputerPlayers() && !terminal) {
             executor.submit(() -> requestBotMovesIfNeeded(active));
         }
         return new MoveResult(200, "accepted", snapshot);
@@ -374,7 +408,7 @@ public final class DirectMatchHost {
             snapshot = buildPublicSnapshotLocked(active);
         }
         sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
-        publishAsync(active);
+        publishAsync(active, true);
         if (active.hasComputerPlayers()) {
             executor.submit(() -> sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId)));
         }
@@ -417,33 +451,86 @@ public final class DirectMatchHost {
         return activeMatches.size();
     }
 
+    public Set<String> busyPlayerNames() {
+        Set<String> busy = new HashSet<>();
+        for (ActiveMatch active : activeMatches.values()) {
+            synchronized (active) {
+                if (active.match.isCompleted() || active.aborted) {
+                    continue;
+                }
+                for (int i = 0; i < active.playerNames.size(); i++) {
+                    if (active.playerUrls.get(i) != null) {
+                        busy.add(active.playerNames.get(i));
+                    }
+                }
+            }
+        }
+        return Set.copyOf(busy);
+    }
+
+    /**
+     * Waits up to {@code timeout} for a match (and its final spectator publish) to finish.
+     * If the deadline expires while still running, aborts the match cleanly so Cloud Run
+     * requests never hang indefinitely.
+     */
+    public Optional<MatchOutcome> awaitMatchCompletion(String matchKey, Duration timeout) {
+        ActiveMatch active = activeMatches.get(matchKey);
+        if (active == null) {
+            return Optional.empty();
+        }
+        try {
+            MatchOutcome outcome = active.finishedFuture.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            return Optional.of(outcome);
+        } catch (TimeoutException e) {
+            LOG.warn("Scheduled match {} exceeded deadline ({}s); aborting cleanly.", active.matchId, timeout.toSeconds());
+            abortMatch(matchKey, "", true);
+            try {
+                return Optional.of(active.finishedFuture.get(10, TimeUnit.SECONDS));
+            } catch (Exception ignored) {
+                return Optional.of(buildOutcome(active));
+            }
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            return Optional.of(buildOutcome(active));
+        }
+    }
+
     private void runStartAndBotLoop(ActiveMatch active) {
         List<Role> roles = active.machine.getRoles();
+        List<CompletableFuture<Void>> startFutures = new ArrayList<>();
         for (int i = 0; i < roles.size(); i++) {
-            String url = active.playerUrls.get(i);
+            final int seat = i;
+            String url = active.playerUrls.get(seat);
             if (url == null || url.isBlank()) {
                 continue;
             }
             String req = RequestBuilder.getStartRequest(
                 active.matchId,
-                roles.get(i),
+                roles.get(seat),
                 active.game.getRules(),
                 active.match.getStartClock(),
                 active.match.getPlayClock(),
                 active.match.getGdlScrambler()
             );
-            try {
-                httpClient.post(URI.create(url), "text/plain", req.getBytes(StandardCharsets.UTF_8), Map.of());
-            } catch (Exception e) {
-                LOG.warn("START request failed for match {} seat {}: {}", active.matchKey, i, e.getMessage());
-            }
+            startFutures.add(CompletableFuture.runAsync(() -> {
+                try {
+                    httpClient.post(URI.create(url), "text/plain", req.getBytes(StandardCharsets.UTF_8), Map.of());
+                } catch (Exception e) {
+                    LOG.warn("START request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+                }
+            }, executor));
         }
+        CompletableFuture.allOf(startFutures.toArray(new CompletableFuture[0])).join();
         synchronized (active) {
             active.started = true;
         }
-        publishAsync(active);
+        publishAsync(active, false);
         requestBotMovesIfNeeded(active);
     }
+
+    private record BotMoveFetch(int seat, String chosenMove, String error) {}
 
     private void requestBotMovesIfNeeded(ActiveMatch active) {
         synchronized (active) {
@@ -474,39 +561,17 @@ public final class DirectMatchHost {
                 }
 
                 String playReq = RequestBuilder.getPlayRequest(active.matchId, lastMoves, active.match.getGdlScrambler());
+                List<CompletableFuture<BotMoveFetch>> futures = new ArrayList<>(waitingBots.size());
                 for (int seat : waitingBots) {
                     String botUrl = active.playerUrls.get(seat);
-                    String chosenMove = null;
-                    String error = "";
-                    try {
-                        SsrfSafeHttpClient.HttpResult resp = httpClient.post(
-                            URI.create(botUrl),
-                            "text/plain",
-                            playReq.getBytes(StandardCharsets.UTF_8),
-                            Map.of()
-                        );
-                        if (resp.statusCode() == 200) {
-                            String raw = resp.bodyUtf8().trim();
-                            try {
-                                String unscrambled = active.match.getGdlScrambler().unscramble(raw).toString();
-                                synchronized (active) {
-                                    Move m = active.machine.getMoveFromTerm(GdlFactory.createTerm(unscrambled));
-                                    if (active.machine.getLegalMoves(active.currentState(), active.machine.getRoles().get(seat)).contains(m)) {
-                                        chosenMove = m.toString();
-                                    } else {
-                                        error = "IL " + raw;
-                                    }
-                                }
-                            } catch (Exception parseErr) {
-                                error = "IL " + raw;
-                            }
-                        } else {
-                            error = "CE HTTP " + resp.statusCode();
-                        }
-                    } catch (Exception e) {
-                        error = "TO";
-                        LOG.warn("PLAY request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
-                    }
+                    futures.add(CompletableFuture.supplyAsync(() -> fetchBotMove(active, seat, botUrl, playReq), executor));
+                }
+                List<BotMoveFetch> responses = futures.stream().map(CompletableFuture::join).toList();
+
+                for (BotMoveFetch resp : responses) {
+                    int seat = resp.seat();
+                    String chosenMove = resp.chosenMove();
+                    String error = resp.error();
                     synchronized (active) {
                         if (active.aborted || active.match.isCompleted() || step != active.match.getMoveHistory().size()) {
                             break;
@@ -521,6 +586,8 @@ public final class DirectMatchHost {
                                 active.match.markAborted();
                                 break;
                             }
+                        } else if (error.isEmpty()) {
+                            active.legalMoveCounts[seat]++;
                         }
                         active.pendingMoves[seat] = chosenMove;
                         active.pendingErrors[seat] = error;
@@ -529,6 +596,7 @@ public final class DirectMatchHost {
 
                 ObjectNode snapshot = null;
                 boolean completed = false;
+                boolean abortedNow = false;
                 synchronized (active) {
                     if (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
                         while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
@@ -536,42 +604,95 @@ public final class DirectMatchHost {
                         }
                         snapshot = buildPublicSnapshotLocked(active);
                         completed = active.match.isCompleted();
+                        abortedNow = active.aborted;
+                    } else if (active.aborted) {
+                        snapshot = buildPublicSnapshotLocked(active);
+                        abortedNow = true;
                     } else {
                         break;
                     }
                 }
                 if (snapshot != null) {
                     sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
-                    publishAsync(active);
-                }
-                if (completed) {
-                    List<Move> finalMoves;
-                    synchronized (active) {
-                        int lastIdx = active.match.getMoveHistory().size() - 1;
-                        finalMoves = lastIdx >= 0 ? toMoveList(active, active.match.getMoveHistory().get(lastIdx)) : null;
+                    if (completed || abortedNow) {
+                        if (completed) {
+                            List<Move> finalMoves;
+                            synchronized (active) {
+                                int lastIdx = active.match.getMoveHistory().size() - 1;
+                                finalMoves = lastIdx >= 0 ? toMoveList(active, active.match.getMoveHistory().get(lastIdx)) : null;
+                            }
+                            sendTerminalBotMessage(active, RequestBuilder.getStopRequest(active.matchId, finalMoves, active.match.getGdlScrambler()));
+                        } else {
+                            sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
+                        }
+                        publishNow(active);
+                        notifyFinishedIfTerminal(active);
+                        break;
+                    } else {
+                        publishAsync(active, false);
                     }
-                    sendTerminalBotMessage(active, RequestBuilder.getStopRequest(active.matchId, finalMoves, active.match.getGdlScrambler()));
-                    break;
                 }
             }
         } finally {
             synchronized (active) {
                 active.advancing = false;
             }
+            if (active.match.isCompleted() || active.aborted) {
+                notifyFinishedIfTerminal(active);
+            }
         }
     }
 
+    private BotMoveFetch fetchBotMove(ActiveMatch active, int seat, String botUrl, String playReq) {
+        String chosenMove = null;
+        String error = "";
+        try {
+            SsrfSafeHttpClient.HttpResult resp = httpClient.post(
+                URI.create(botUrl),
+                "text/plain",
+                playReq.getBytes(StandardCharsets.UTF_8),
+                Map.of()
+            );
+            if (resp.statusCode() == 200) {
+                String raw = resp.bodyUtf8().trim();
+                try {
+                    String unscrambled = active.match.getGdlScrambler().unscramble(raw).toString();
+                    synchronized (active) {
+                        Move m = active.machine.getMoveFromTerm(GdlFactory.createTerm(unscrambled));
+                        if (active.machine.getLegalMoves(active.currentState(), active.machine.getRoles().get(seat)).contains(m)) {
+                            chosenMove = m.toString();
+                        } else {
+                            error = "IL " + raw;
+                        }
+                    }
+                } catch (Exception parseErr) {
+                    error = "IL " + raw;
+                }
+            } else {
+                error = "CE HTTP " + resp.statusCode();
+            }
+        } catch (Exception e) {
+            error = "TO";
+            LOG.warn("PLAY request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+        }
+        return new BotMoveFetch(seat, chosenMove, error);
+    }
+
     private void sendTerminalBotMessage(ActiveMatch active, String body) {
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
         for (String url : active.playerUrls) {
             if (url == null || url.isBlank()) {
                 continue;
             }
-            try {
-                httpClient.post(URI.create(url), "text/plain", body.getBytes(StandardCharsets.UTF_8), Map.of());
-            } catch (Exception e) {
-                LOG.debug("Terminal bot message failed for {}: {}", active.matchKey, e.getMessage());
-            }
+            futures.add(CompletableFuture.runAsync(() -> {
+                try {
+                    httpClient.post(URI.create(url), "text/plain", body.getBytes(StandardCharsets.UTF_8), Map.of());
+                } catch (Exception e) {
+                    LOG.debug("Terminal bot message failed for {}: {}", active.matchKey, e.getMessage());
+                }
+            }, executor));
         }
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
     }
 
     private void advanceLocked(ActiveMatch active) {
@@ -590,6 +711,10 @@ public final class DirectMatchHost {
             active.match.appendErrors(errors);
             if (active.machine.isTerminal(nextState)) {
                 active.match.markCompleted(active.machine.getGoals(nextState));
+            } else if (active.match.getMoveHistory().size() >= MAX_MATCH_STEPS) {
+                LOG.warn("Match {} hit safety step cap ({}); aborting.", active.matchId, MAX_MATCH_STEPS);
+                active.aborted = true;
+                active.match.markAborted();
             } else {
                 fillAutomaticMovesLocked(active);
             }
@@ -690,78 +815,136 @@ public final class DirectMatchHost {
         return node;
     }
 
-    private void publishAsync(ActiveMatch active) {
+    private void publishAsync(ActiveMatch active, boolean notifyOnComplete) {
+        executor.submit(() -> {
+            publishNow(active);
+            if (notifyOnComplete) {
+                notifyFinishedIfTerminal(active);
+            }
+        });
+    }
+
+    private void publishNow(ActiveMatch active) {
         String base = config.matchesBaseUrl();
         if (base == null || base.isBlank()) {
             return;
         }
-        executor.submit(() -> {
-            synchronized (active.publishLock) {
-                try {
-                    String payload;
-                    boolean payloadTerminal;
+        synchronized (active.publishLock) {
+            try {
+                String payload;
+                boolean payloadTerminal;
+                synchronized (active) {
+                    payload = active.match.toJSON();
+                    payloadTerminal = active.match.isCompleted() || active.aborted;
+                }
+                String form = "AUTH=" + URLEncoder.encode(active.spectatorAuthToken, StandardCharsets.UTF_8)
+                    + "&DATA=" + URLEncoder.encode(payload, StandardCharsets.UTF_8);
+                SsrfSafeHttpClient.HttpResult resp = httpClient.post(
+                    URI.create(base),
+                    "application/x-www-form-urlencoded",
+                    form.getBytes(StandardCharsets.UTF_8),
+                    Map.of()
+                );
+                ObjectNode updated = null;
+                if (resp.statusCode() == 200) {
+                    String key = resp.bodyUtf8().trim();
                     synchronized (active) {
-                        payload = active.match.toJSON();
-                        payloadTerminal = active.match.isCompleted() || active.aborted;
-                    }
-                    String form = "AUTH=" + URLEncoder.encode(active.spectatorAuthToken, StandardCharsets.UTF_8)
-                        + "&DATA=" + URLEncoder.encode(payload, StandardCharsets.UTF_8);
-                    SsrfSafeHttpClient.HttpResult resp = httpClient.post(
-                        URI.create(base),
-                        "application/x-www-form-urlencoded",
-                        form.getBytes(StandardCharsets.UTF_8),
-                        Map.of()
-                    );
-                    ObjectNode updated = null;
-                    if (resp.statusCode() == 200) {
-                        String key = resp.bodyUtf8().trim();
-                        synchronized (active) {
-                            boolean keyChanged = !key.isEmpty() && !key.equals(active.spectatorMatchKey);
-                            boolean finalChanged = payloadTerminal && !active.finalPublished;
-                            if (!key.isEmpty()) {
-                                active.spectatorMatchKey = key;
-                            }
-                            if (payloadTerminal) {
-                                active.finalPublished = true;
-                            }
-                            active.lastPublishedError = "";
-                            if (keyChanged || finalChanged) {
-                                updated = buildPublicSnapshotLocked(active);
-                            }
+                        boolean keyChanged = !key.isEmpty() && !key.equals(active.spectatorMatchKey);
+                        boolean finalChanged = payloadTerminal && !active.finalPublished;
+                        if (!key.isEmpty()) {
+                            active.spectatorMatchKey = key;
                         }
-                    } else {
-                        String err = "HTTP " + resp.statusCode();
-                        synchronized (active) {
-                            active.lastPublishedError = err;
-                            if (payloadTerminal) {
-                                updated = buildPublicSnapshotLocked(active);
-                            }
+                        if (payloadTerminal) {
+                            active.finalPublished = true;
                         }
-                        LOG.warn(
-                            "Spectator publish rejected for {} (HTTP {}): {}",
-                            active.matchId,
-                            resp.statusCode(),
-                            resp.bodyUtf8().trim()
-                        );
-                    }
-                    if (updated != null) {
-                        sseBroadcaster.publish("match:" + active.matchKey, "update", updated.toString());
-                    }
-                } catch (Exception e) {
-                    ObjectNode updated = null;
-                    synchronized (active) {
-                        active.lastPublishedError = e.getClass().getSimpleName();
-                        if (active.match.isCompleted() || active.aborted) {
+                        active.lastPublishedError = "";
+                        if (keyChanged || finalChanged) {
                             updated = buildPublicSnapshotLocked(active);
                         }
                     }
-                    if (updated != null) {
-                        sseBroadcaster.publish("match:" + active.matchKey, "update", updated.toString());
+                } else {
+                    String err = "HTTP " + resp.statusCode();
+                    synchronized (active) {
+                        active.lastPublishedError = err;
+                        if (payloadTerminal) {
+                            updated = buildPublicSnapshotLocked(active);
+                        }
                     }
-                    LOG.warn("Spectator publish failed for {}: {}", active.matchId, e.getMessage());
+                    LOG.warn(
+                        "Spectator publish rejected for {} (HTTP {}): {}",
+                        active.matchId,
+                        resp.statusCode(),
+                        resp.bodyUtf8().trim()
+                    );
+                }
+                if (updated != null) {
+                    sseBroadcaster.publish("match:" + active.matchKey, "update", updated.toString());
+                }
+            } catch (Exception e) {
+                ObjectNode updated = null;
+                synchronized (active) {
+                    active.lastPublishedError = e.getClass().getSimpleName();
+                    if (active.match.isCompleted() || active.aborted) {
+                        updated = buildPublicSnapshotLocked(active);
+                    }
+                }
+                if (updated != null) {
+                    sseBroadcaster.publish("match:" + active.matchKey, "update", updated.toString());
+                }
+                LOG.warn("Spectator publish failed for {}: {}", active.matchId, e.getMessage());
+            }
+        }
+    }
+
+    private void notifyFinishedIfTerminal(ActiveMatch active) {
+        MatchOutcome outcome = null;
+        synchronized (active) {
+            if (!active.match.isCompleted() && !active.aborted) {
+                return;
+            }
+            if (!active.outcomeNotified) {
+                active.outcomeNotified = true;
+                outcome = buildOutcomeLocked(active);
+            }
+        }
+        if (outcome != null) {
+            active.finishedFuture.complete(outcome);
+            Consumer<MatchOutcome> listener = completionListener;
+            if (listener != null) {
+                try {
+                    listener.accept(outcome);
+                } catch (Exception e) {
+                    LOG.warn("Match completion listener failed for {}: {}", active.matchId, e.getMessage());
                 }
             }
-        });
+        }
+    }
+
+    private MatchOutcome buildOutcome(ActiveMatch active) {
+        synchronized (active) {
+            return buildOutcomeLocked(active);
+        }
+    }
+
+    private MatchOutcome buildOutcomeLocked(ActiveMatch active) {
+        List<Boolean> computerSeats = new ArrayList<>(active.playerUrls.size());
+        List<Integer> legals = new ArrayList<>(active.legalMoveCounts.length);
+        for (int i = 0; i < active.playerUrls.size(); i++) {
+            computerSeats.add(active.playerUrls.get(i) != null);
+            legals.add(active.legalMoveCounts[i]);
+        }
+        return new MatchOutcome(
+            active.matchKey,
+            active.matchId,
+            active.gameMetaUrl,
+            active.spectatorMatchKey,
+            active.match.isCompleted(),
+            active.aborted,
+            List.copyOf(active.playerNames),
+            List.copyOf(computerSeats),
+            List.copyOf(legals),
+            active.match.getMoveHistory().size()
+        );
     }
 
     private Game loadGameFromUrl(String gameUrl) throws Exception {
@@ -853,12 +1036,13 @@ public final class DirectMatchHost {
         return normalized;
     }
 
-    private void validateBotUrl(String rawUrl) throws Exception {
+    private String validateAndNormalizeBotUrl(String rawUrl) throws Exception {
         String candidate = rawUrl.trim();
         if (!candidate.startsWith("http://") && !candidate.startsWith("https://")) {
             candidate = "http://" + candidate;
         }
         httpClient.validateTargetUri(URI.create(candidate));
+        return candidate;
     }
 
     private void evictOldCompletedMatches() {

@@ -4,14 +4,19 @@ import {
   AppShell,
   DataTable,
   MetricCard,
+  PlayerActivityLegend,
+  PlayerStatusDot,
   SandboxedBoardFrame,
   StatusBadge,
   cachedFetchJson,
   cachedFetchText,
   gdlStateToXml,
+  isRealPlayerName,
   peekCachedJson,
   renderGameState,
   useGgpAuth,
+  usePlayerActivityMap,
+  type PlayerActivityStatus,
   type StatusTone
 } from '@ggp/ui';
 import {
@@ -64,6 +69,8 @@ interface PlayerInfo {
   exponentURL?: string;
   exponentVizURL?: string;
   infoStatus: string;
+  lastActiveAt?: number;
+  activityState?: string;
   imageURL: string;
   thumbURL: string;
   isOwner: boolean;
@@ -108,12 +115,15 @@ function playerToEditorValues(p: PlayerInfo): PlayerEditorValues {
 interface OverallStats {
   eloRank?: Record<string, number>;
   agonScaledSkill?: Record<string, number>;
+  lastPlayed?: Record<string, number>;
 }
 
 interface EnrichedPlayer extends PlayerInfo {
   elo: number | null;
   agon: number | null;
   statusLabel: string;
+  activityStatus: PlayerActivityStatus;
+  resolvedLastActiveAt: number | null;
 }
 
 const OVERALL_STATS_URL =
@@ -595,20 +605,28 @@ export function App() {
     });
   }, [selectedGameRoles]);
 
+  const playerActivity = usePlayerActivityMap({
+    tiltyardPlayers: players,
+    overallLastPlayed: overallStats?.lastPlayed
+  });
+
   const enrichedPlayers = useMemo<EnrichedPlayer[]>(() => {
     const eloMap = overallStats?.eloRank ?? {};
     const agonMap = overallStats?.agonScaledSkill ?? {};
     return players.map((p) => {
       const rawElo = eloMap[p.name];
       const rawAgon = agonMap[p.name];
+      const activity = playerActivity.getEntry(p.name);
       return {
         ...p,
         elo: typeof rawElo === 'number' && Number.isFinite(rawElo) ? rawElo : null,
         agon: typeof rawAgon === 'number' && Number.isFinite(rawAgon) ? rawAgon : null,
-        statusLabel: playerStatusLabel(p)
+        statusLabel: playerStatusLabel(p),
+        activityStatus: activity.status,
+        resolvedLastActiveAt: activity.lastActiveAt
       };
     });
-  }, [players, overallStats]);
+  }, [players, overallStats, playerActivity]);
 
   const selectedPlayer = useMemo(
     () => (selectedPlayerName ? enrichedPlayers.find((p) => p.name === selectedPlayerName) ?? null : null),
@@ -1055,7 +1073,7 @@ export function App() {
     }
   };
 
-  const activePlayers = players.filter((p) => p.isEnabled).length;
+  const activePlayers = enrichedPlayers.filter((p) => p.activityStatus === 'active').length;
   const activeTournaments = tournaments.filter((t) => t.hasBegun && !t.hasFinished).length;
   const finishedTournaments = tournaments.filter((t) => t.hasFinished).length;
   const isUnknownPath =
@@ -1188,7 +1206,26 @@ export function App() {
               emptyMessage="No active hosted matches right now. Start one from the Play tab!"
               columns={[
                 { key: 'game', header: 'Game', isRowHeader: true, render: (m) => m.gameName },
-                { key: 'players', header: 'Players', render: (m) => m.playerNames.join(' vs ') },
+                {
+                  key: 'players',
+                  header: 'Players',
+                  render: (m) => (
+                    <span>
+                      {m.playerNames.map((name, idx) => {
+                        const entry = isRealPlayerName(name) ? playerActivity.getEntry(name) : null;
+                        return (
+                          <span key={`${name}-${idx}`}>
+                            {idx > 0 ? ' vs ' : null}
+                            {entry ? (
+                              <PlayerStatusDot status={entry.status} lastActiveAt={entry.lastActiveAt} size="sm" />
+                            ) : null}
+                            {name}
+                          </span>
+                        );
+                      })}
+                    </span>
+                  )
+                },
                 { key: 'step', header: 'Step', render: (m) => String(m.step) },
                 {
                   key: 'status',
@@ -1541,7 +1578,11 @@ export function App() {
           {selectedPlayer && (
             <section className="ty-card ty-detail-drawer" aria-label={`Details for ${selectedPlayer.name}`}>
               <div className="ty-row-actions" style={{ justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0 }}>
+                <h2 style={{ margin: 0, display: 'inline-flex', alignItems: 'center' }}>
+                  <PlayerStatusDot
+                    status={selectedPlayer.activityStatus}
+                    lastActiveAt={selectedPlayer.resolvedLastActiveAt}
+                  />
                   <img
                     className="ty-avatar"
                     src={selectedPlayer.imageURL}
@@ -1688,7 +1729,10 @@ export function App() {
 
           <section className="ty-card">
             <div className="ty-row-actions" style={{ justifyContent: 'space-between', marginBottom: '0.75rem' }}>
-              <h2 style={{ margin: 0 }}>Directory ({filteredPlayers.length})</h2>
+              <div className="ty-row-actions" style={{ gap: '0.75rem' }}>
+                <h2 style={{ margin: 0 }}>Directory ({filteredPlayers.length})</h2>
+                <PlayerActivityLegend />
+              </div>
               <div className="ty-players-controls">
                 {auth.user ? (
                   <button
@@ -1798,7 +1842,8 @@ export function App() {
               defaultSort={{ key: 'elo', direction: 'desc' }}
               priorityComparator={(a, b, sort) => {
                 if (!activeFirst || sort?.key === 'status') return 0;
-                return (a.isEnabled ? 0 : 1) - (b.isEnabled ? 0 : 1);
+                const rank = (s: PlayerActivityStatus) => (s === 'active' ? 0 : s === 'recent' ? 1 : 2);
+                return rank(a.activityStatus) - rank(b.activityStatus);
               }}
               tieBreakComparator={(a, b) => {
                 if (a.elo !== b.elo) {
@@ -1830,6 +1875,7 @@ export function App() {
                         setPlayerActionErr('');
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
+                      className="ggp-player-inline"
                       style={{
                         background: 'none',
                         border: 'none',
@@ -1840,6 +1886,10 @@ export function App() {
                         cursor: 'pointer'
                       }}
                     >
+                      <PlayerStatusDot
+                        status={p.activityStatus}
+                        lastActiveAt={p.resolvedLastActiveAt}
+                      />
                       <img
                         className="ty-avatar"
                         src={p.thumbURL}
@@ -1852,7 +1902,7 @@ export function App() {
                           }
                         }}
                       />
-                      {p.name}
+                      <span>{p.name}</span>
                     </button>
                   )
                 },
@@ -1921,7 +1971,23 @@ export function App() {
                   Close
                 </button>
               </div>
-              <p>Players: {selectedTournament.players.join(', ') || 'None recorded'}</p>
+              <p>
+                Players:{' '}
+                {selectedTournament.players.length === 0
+                  ? 'None recorded'
+                  : selectedTournament.players.map((pName, idx) => {
+                      const entry = isRealPlayerName(pName) ? playerActivity.getEntry(pName) : null;
+                      return (
+                        <span key={`${pName}-${idx}`}>
+                          {idx > 0 ? ', ' : null}
+                          {entry ? (
+                            <PlayerStatusDot status={entry.status} lastActiveAt={entry.lastActiveAt} size="sm" />
+                          ) : null}
+                          {pName}
+                        </span>
+                      );
+                    })}
+              </p>
               {selectedTournament.displayData?.standings && (
                 <>
                   <h3>Standings</h3>

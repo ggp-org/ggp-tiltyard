@@ -74,6 +74,7 @@ public final class TiltyardServer {
     private final SsrfSafeHttpClient httpClient;
     private final SseBroadcaster sseBroadcaster;
     private final DirectMatchHost matchHost;
+    private final TiltyardScheduler scheduler;
     private final Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier;
     private final OidcTokenVerifier oidcVerifier;
     private final RateLimiter readLimiter;
@@ -101,6 +102,7 @@ public final class TiltyardServer {
             keyProvider,
             avatarStorage,
             httpClient,
+            httpClient,
             sseBroadcaster,
             matchHost,
             firebaseVerifier == null ? null : firebaseVerifier::verifyAuthorizationHeader,
@@ -119,6 +121,32 @@ public final class TiltyardServer {
         Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier,
         OidcTokenVerifier oidcVerifier
     ) {
+        this(
+            config,
+            store,
+            keyProvider,
+            avatarStorage,
+            httpClient,
+            httpClient,
+            sseBroadcaster,
+            matchHost,
+            authHeaderVerifier,
+            oidcVerifier
+        );
+    }
+
+    public TiltyardServer(
+        TiltyardConfig config,
+        TiltyardStore store,
+        SigningKeyProvider keyProvider,
+        AvatarStorage avatarStorage,
+        SsrfSafeHttpClient httpClient,
+        SsrfSafeHttpClient pingHttpClient,
+        SseBroadcaster sseBroadcaster,
+        DirectMatchHost matchHost,
+        Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier,
+        OidcTokenVerifier oidcVerifier
+    ) {
         this.config = config;
         this.store = store;
         this.keyProvider = keyProvider;
@@ -132,6 +160,14 @@ public final class TiltyardServer {
         this.writeLimiter = new RateLimiter(config.writeRateLimitPerMinute(), Duration.ofMinutes(1));
         this.sessionCookies = new SessionCookieManager(keyProvider);
         this.staticRoot = Path.of(config.staticDir()).toAbsolutePath().normalize();
+        this.scheduler = new TiltyardScheduler(
+            config,
+            store,
+            matchHost,
+            pingHttpClient != null ? pingHttpClient : httpClient,
+            this::loadGamesMetadataJson
+        );
+        this.matchHost.setCompletionListener(this.scheduler::handleMatchOutcome);
     }
 
     public Javalin createApp() {
@@ -495,6 +531,7 @@ public final class TiltyardServer {
             String imageLarge = "";
             String imageThumb = "";
             String avatarObjectKey = "";
+            long lastActiveAt = 0L;
             if (existingOpt.isPresent()) {
                 PlayerRecord old = existingOpt.get();
                 ownerEmails.addAll(old.ownerEmails());
@@ -502,6 +539,7 @@ public final class TiltyardServer {
                 imageLarge = old.imageLargeUrl();
                 imageThumb = old.imageThumbUrl();
                 avatarObjectKey = old.avatarObjectKey();
+                lastActiveAt = old.lastActiveAt();
             }
             if (user.email() != null && !user.email().isBlank()) {
                 ownerEmails.add(user.email().trim().toLowerCase(Locale.ROOT));
@@ -522,13 +560,26 @@ public final class TiltyardServer {
                         Map.of()
                     );
                     infoFull = ping.bodyUtf8();
-                    InfoResponse info = InfoResponse.create(infoFull);
-                    String status = info.getStatus();
-                    infoStatus = (status == null || status.isBlank()) ? "error" : status.substring(0, Math.min(20, status.length()));
+                    if (ping.statusCode() != 200) {
+                        infoStatus = "error";
+                        infoError = "HTTP " + ping.statusCode();
+                    } else {
+                        InfoResponse info = InfoResponse.create(infoFull);
+                        String status = info.getStatus() == null ? "" : info.getStatus().trim().toLowerCase(Locale.ROOT);
+                        if ("available".equals(status) || "busy".equals(status)) {
+                            infoStatus = status;
+                            lastActiveAt = System.currentTimeMillis();
+                        } else {
+                            infoStatus = "error";
+                            infoError = "Invalid info response";
+                        }
+                    }
                 } catch (Exception e) {
                     infoStatus = "error";
                     infoError = e.getClass().getSimpleName();
                 }
+            } else if (enabled && !pingable) {
+                lastActiveAt = System.currentTimeMillis();
             }
 
             PlayerRecord updated = new PlayerRecord(
@@ -552,7 +603,8 @@ public final class TiltyardServer {
                 imageThumb,
                 avatarObjectKey,
                 Set.copyOf(ownerEmails),
-                Set.copyOf(ownerLocalIds)
+                Set.copyOf(ownerLocalIds),
+                lastActiveAt
             );
             store.savePlayer(updated);
             ctx.contentType("application/json; charset=utf-8").result(playerToJson(updated, true).toString());
@@ -589,42 +641,22 @@ public final class TiltyardServer {
             return;
         }
 
-        String infoStatus;
-        String infoError = "";
-        String infoFull = "";
         try {
-            URI target = URI.create(old.url());
-            httpClient.validateTargetUri(target);
-            SsrfSafeHttpClient.HttpResult ping = httpClient.post(
-                target,
-                "text/plain",
-                RequestBuilder.getInfoRequest().getBytes(StandardCharsets.UTF_8),
-                Map.of()
-            );
-            infoFull = ping.bodyUtf8();
-            InfoResponse info = InfoResponse.create(infoFull);
-            String status = info.getStatus();
-            infoStatus = (status == null || status.isBlank())
-                ? "error"
-                : status.substring(0, Math.min(20, status.length()));
+            String rawUrl = old.url().trim();
+            String candidate = (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) ? rawUrl : "http://" + rawUrl;
+            httpClient.validateTargetUri(URI.create(candidate));
         } catch (SsrfSafeHttpClient.SsrfBlockedException e) {
             ctx.status(400).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"Player URL is not permitted.\"}");
             return;
-        } catch (Exception e) {
-            infoStatus = "error";
-            infoError = e.getClass().getSimpleName();
+        } catch (IllegalArgumentException e) {
+            ctx.status(400).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Player URL is invalid.\"}");
+            return;
         }
 
-        PlayerRecord updated = new PlayerRecord(
-            old.name(), old.url(), old.enabled(), old.pingable(), old.registeredForTourney(),
-            old.gdlVersion(), old.visibleEmail(), old.visibleWebsite(), old.exponentUrl(),
-            old.exponentVizUrl(), old.countryCode(), infoStatus, infoError, infoFull,
-            old.strikes(), old.pingStrikes(), old.imageLargeUrl(), old.imageThumbUrl(),
-            old.avatarObjectKey(), old.ownerEmails(), old.ownerLocalIds()
-        );
-        store.savePlayer(updated);
-        ctx.contentType("application/json; charset=utf-8").result(playerToJson(updated, true).toString());
+        TiltyardScheduler.PingOutcome outcome = scheduler.pingAndPersistPlayer(old, false);
+        ctx.contentType("application/json; charset=utf-8").result(playerToJson(outcome.updated(), true).toString());
     }
 
     private void handleUploadPlayerImage(Context ctx) {
@@ -685,7 +717,7 @@ public final class TiltyardServer {
             old.gdlVersion(), old.visibleEmail(), old.visibleWebsite(), old.exponentUrl(),
             old.exponentVizUrl(), old.countryCode(), old.infoStatus(), old.infoError(), old.infoFull(),
             old.strikes(), old.pingStrikes(), avatarUrl, avatarUrl, newObjectKey,
-            old.ownerEmails(), old.ownerLocalIds()
+            old.ownerEmails(), old.ownerLocalIds(), old.lastActiveAt()
         );
         store.savePlayer(updated);
         ctx.contentType("application/json; charset=utf-8").result(playerToJson(updated, true).toString());
@@ -909,30 +941,50 @@ public final class TiltyardServer {
         }
     }
 
-    private void handleGetGames(Context ctx) {
-        applyApiHeaders(ctx, false);
-        if (!checkRateLimit(ctx, readLimiter)) return;
+    private Optional<String> loadGamesMetadataRaw() {
         Instant now = Instant.now();
         if (cachedGamesMetadata != null && now.isBefore(gamesMetadataExpiry)) {
-            ctx.header("Cache-Control", "public, max-age=300, s-maxage=300, stale-while-revalidate=600");
-            ctx.contentType("application/json; charset=utf-8").result(cachedGamesMetadata);
-            return;
+            return Optional.of(cachedGamesMetadata);
         }
         try {
             SsrfSafeHttpClient.HttpResult res = httpClient.get(URI.create(config.gameRepoUrl() + "games/metadata"));
             if (res.statusCode() == 200) {
                 cachedGamesMetadata = res.bodyUtf8();
                 gamesMetadataExpiry = now.plusSeconds(300);
-                ctx.header("Cache-Control", "public, max-age=300, s-maxage=300, stale-while-revalidate=600");
-                ctx.contentType("application/json; charset=utf-8").result(cachedGamesMetadata);
-                return;
+                return Optional.of(cachedGamesMetadata);
             }
         } catch (Exception e) {
             LOG.warn("Failed fetching game metadata from {}: {}", config.gameRepoUrl(), e.getMessage());
         }
-        if (cachedGamesMetadata != null) {
-            ctx.header("Cache-Control", "public, max-age=60, s-maxage=60, stale-while-revalidate=300");
-            ctx.contentType("application/json; charset=utf-8").result(cachedGamesMetadata);
+        return Optional.ofNullable(cachedGamesMetadata);
+    }
+
+    private Optional<JsonNode> loadGamesMetadataJson() {
+        return loadGamesMetadataRaw().flatMap(raw -> {
+            try {
+                return Optional.of(MAPPER.readTree(raw));
+            } catch (Exception e) {
+                LOG.warn("Failed parsing games metadata JSON: {}", e.getMessage());
+                return Optional.empty();
+            }
+        });
+    }
+
+    private void handleGetGames(Context ctx) {
+        applyApiHeaders(ctx, false);
+        if (!checkRateLimit(ctx, readLimiter)) return;
+        Instant now = Instant.now();
+        boolean wasFresh = cachedGamesMetadata != null && now.isBefore(gamesMetadataExpiry);
+        Optional<String> rawOpt = loadGamesMetadataRaw();
+        if (rawOpt.isPresent()) {
+            boolean freshNow = Instant.now().isBefore(gamesMetadataExpiry);
+            ctx.header(
+                "Cache-Control",
+                (wasFresh || freshNow)
+                    ? "public, max-age=300, s-maxage=300, stale-while-revalidate=600"
+                    : "public, max-age=60, s-maxage=60, stale-while-revalidate=300"
+            );
+            ctx.contentType("application/json; charset=utf-8").result(rawOpt.get());
         } else {
             ctx.status(502).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"Game repository temporarily unavailable\"}");
@@ -1111,7 +1163,7 @@ public final class TiltyardServer {
         ctx.header("Cache-Control", "private, no-store");
 
         List<PlayerRecord> allPlayers = store.listPlayers();
-        long activePlayers = allPlayers.stream().filter(PlayerRecord::enabled).count();
+        long activePlayers = allPlayers.stream().filter(PlayerRecord::isCurrentlyActive).count();
         long tourneyRegistered = allPlayers.stream().filter(p -> p.enabled() && p.registeredForTourney()).count();
         long erroredPlayers = allPlayers.stream()
             .filter(p -> p.enabled() && "error".equalsIgnoreCase(p.infoStatus()))
@@ -1122,7 +1174,7 @@ public final class TiltyardServer {
         long activeTournaments = allTournaments.stream().filter(t -> t.hasBegun() && !t.hasFinished()).count();
         long scheduledTournaments = allTournaments.stream().filter(t -> !t.hasBegun() && !t.hasFinished()).count();
 
-        TiltyardStore.SchedulerState scheduler = store.getSchedulerState();
+        TiltyardStore.SchedulerState schedulerState = store.getSchedulerState();
         ObjectNode out = MAPPER.createObjectNode();
         out.put("totalPlayers", allPlayers.size());
         out.put("activePlayers", activePlayers);
@@ -1134,8 +1186,8 @@ public final class TiltyardServer {
         out.put("finishedTournaments", finishedTournaments);
         out.put("activeMatches", matchHost.activeMatchCount());
         ObjectNode schedNode = out.putObject("scheduler");
-        schedNode.put("isDrained", scheduler.isDrained());
-        schedNode.put("isDrainedExceptTournament", scheduler.isDrainedExceptTournament());
+        schedNode.put("isDrained", schedulerState.isDrained());
+        schedNode.put("isDrainedExceptTournament", schedulerState.isDrainedExceptTournament());
         out.put("signingKeySource", keyProvider.getSource());
         out.put("hostId", keyProvider.getHostId());
         out.put("adminEmail", adminOpt.get().email() != null ? adminOpt.get().email() : "");
@@ -1147,24 +1199,17 @@ public final class TiltyardServer {
         if (!checkRateLimit(ctx, writeLimiter)) return;
         if (requireAdmin(ctx).isEmpty()) return;
 
-        TiltyardStore.SchedulerState state = store.getSchedulerState();
-        long activePlayers = store.listPlayers().stream().filter(PlayerRecord::enabled).count();
-        ObjectNode out = MAPPER.createObjectNode();
-        out.put("isDrained", state.isDrained());
-        out.put("isDrainedExceptTournament", state.isDrainedExceptTournament());
-        out.put("activeMatches", matchHost.activeMatchCount());
-        out.put("activePlayers", activePlayers);
-        if (state.isDrained() && !state.isDrainedExceptTournament()) {
-            out.put("status", "paused");
-            out.put("message", "Scheduler is paused (drained); no matches started.");
-        } else if (state.isDrainedExceptTournament()) {
-            out.put("status", "tournaments_only");
-            out.put("message", "Scheduling check complete (tournaments-only mode; " + activePlayers + " active players).");
-        } else {
-            out.put("status", "checked");
-            out.put("message", "Scheduling check complete (running mode; " + activePlayers + " active players, " + matchHost.activeMatchCount() + " active matches).");
+        boolean await = false;
+        String rawBody = ctx.body();
+        if (rawBody != null && !rawBody.isBlank()) {
+            try {
+                await = MAPPER.readTree(rawBody).path("await").asBoolean(false);
+            } catch (Exception ignored) {
+                await = false;
+            }
         }
-        ctx.contentType("application/json; charset=utf-8").result(out.toString());
+        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(await, Duration.ofSeconds(480));
+        ctx.contentType("application/json; charset=utf-8").result(result.toJson().toString());
     }
 
     private void handleCronSchedulingRound(Context ctx) {
@@ -1179,14 +1224,8 @@ public final class TiltyardServer {
                 .result("{\"error\":\"Unauthorized\"}");
             return;
         }
-        TiltyardStore.SchedulerState state = store.getSchedulerState();
-        if (state.isDrained()) {
-            ctx.contentType("application/json; charset=utf-8")
-                .result("{\"status\":\"paused\",\"message\":\"Scheduler is drained; no matches started.\"}");
-            return;
-        }
-        ctx.contentType("application/json; charset=utf-8")
-            .result("{\"status\":\"idle\",\"message\":\"Scheduling round checked.\"}");
+        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(true, Duration.ofSeconds(480));
+        ctx.contentType("application/json; charset=utf-8").result(result.toJson().toString());
     }
 
     private void handleStaticOrSpa(Context ctx) {
@@ -1350,6 +1389,7 @@ public final class TiltyardServer {
 
     private ObjectNode playerToJson(PlayerRecord p, boolean includePrivate) {
         ObjectNode node = MAPPER.createObjectNode();
+        long now = System.currentTimeMillis();
         node.put("name", p.name());
         node.put("isEnabled", p.enabled());
         node.put("isPingable", p.pingable());
@@ -1359,6 +1399,8 @@ public final class TiltyardServer {
         node.put("exponentURL", p.exponentUrl());
         node.put("exponentVizURL", p.exponentVizUrl());
         node.put("infoStatus", p.infoStatus());
+        node.put("lastActiveAt", p.lastActiveAt());
+        node.put("activityState", p.activityState(now));
         node.put("imageURL", p.effectiveLargeImageUrl());
         node.put("thumbURL", p.effectiveThumbImageUrl());
         node.put("isOwner", includePrivate);
@@ -1486,7 +1528,18 @@ public final class TiltyardServer {
         } catch (Exception e) {
             LOG.warn("GCS avatar storage disabled: {}", e.getClass().getSimpleName());
         }
-        SsrfSafeHttpClient httpClient = new SsrfSafeHttpClient();
+        SsrfSafeHttpClient httpClient = new SsrfSafeHttpClient(
+            Duration.ofSeconds(5),
+            Duration.ofSeconds(30),
+            2 * 1024 * 1024,
+            3
+        );
+        SsrfSafeHttpClient pingHttpClient = new SsrfSafeHttpClient(
+            Duration.ofSeconds(3),
+            Duration.ofSeconds(4),
+            64 * 1024,
+            2
+        );
         SseBroadcaster sseBroadcaster = new SseBroadcaster();
         DirectMatchHost matchHost = new DirectMatchHost(config, keyProvider, httpClient, sseBroadcaster);
         FirebaseTokenVerifier firebaseVerifier = initFirebaseVerifier(config);
@@ -1495,7 +1548,16 @@ public final class TiltyardServer {
             : new OidcTokenVerifier(config.oidcAudience(), config.oidcAllowedEmails());
 
         TiltyardServer server = new TiltyardServer(
-            config, store, keyProvider, avatarStorage, httpClient, sseBroadcaster, matchHost, firebaseVerifier, oidcVerifier
+            config,
+            store,
+            keyProvider,
+            avatarStorage,
+            httpClient,
+            pingHttpClient,
+            sseBroadcaster,
+            matchHost,
+            firebaseVerifier == null ? null : firebaseVerifier::verifyAuthorizationHeader,
+            oidcVerifier
         );
         LOG.info("Starting ggp-tiltyard on port {} (project={}, fallbackKey={})",
             config.port(), config.projectId(), config.allowDatastoreKeyFallback());

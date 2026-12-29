@@ -515,10 +515,10 @@ class TiltyardServerTest {
         assertEquals(200, unpause.statusCode());
         assertFalse(MAPPER.readTree(get("/api/scheduler").body()).path("isDrained").asBoolean());
 
-        // Admin runs scheduling check
+        // Admin runs scheduling check (SampleBot is unreachable in offline test -> idle)
         HttpResponse<String> check = postJsonAuthed("/api/admin/scheduler/run", "{}", "Bearer token-admin");
         assertEquals(200, check.statusCode());
-        assertEquals("checked", MAPPER.readTree(check.body()).path("status").asText());
+        assertEquals("idle", MAPPER.readTree(check.body()).path("status").asText());
 
         // Admin pauses scheduler again
         assertEquals(200, postJsonAuthed(
@@ -815,6 +815,211 @@ class TiltyardServerTest {
         // Past 90-day absolute cap: rejected even if sliding kept refreshing
         Instant tDay90 = t0.plusSeconds(90L * 24 * 3600);
         assertTrue(manager.verifyCookieValue(rCap.cookieValue(), tDay90).isEmpty());
+    }
+
+    @Test
+    void playerActivityStateDistinguishesActiveRecentAndInactive() throws Exception {
+        long now = 1_800_000_000_000L;
+        PlayerRecord active = new PlayerRecord(
+            "OnlineBot", "http://example.com/", true, true, false,
+            "GDLv1", "", "", "", "", "", "available", "", "", 0, 0, "", "", "",
+            Set.of(), Set.of(), now - 60_000L
+        );
+        PlayerRecord awayRecent = new PlayerRecord(
+            "RecentBot", "http://example.com/", false, true, false,
+            "GDLv1", "", "", "", "", "", "", "", "", 0, 0, "", "", "",
+            Set.of(), Set.of(), now - (3L * 24 * 3600 * 1000L)
+        );
+        PlayerRecord erroredRecent = new PlayerRecord(
+            "ErroredRecentBot", "http://example.com/", true, true, false,
+            "GDLv1", "", "", "", "", "", "error", "HTTP 503", "", 0, 2, "", "", "",
+            Set.of(), Set.of(), now - (2L * 24 * 3600 * 1000L)
+        );
+        PlayerRecord stale = new PlayerRecord(
+            "OldBot", "http://example.com/", false, true, false,
+            "GDLv1", "", "", "", "", "", "", "", "", 0, 0, "", "", "",
+            Set.of(), Set.of(), now - (10L * 24 * 3600 * 1000L)
+        );
+        PlayerRecord brokenLegacy = new PlayerRecord(
+            "BrokenLegacy", "http://example.com/", true, true, false,
+            "GDLv1", "", "", "", "", "", "The", "", "", 0, 0, "", "", "",
+            Set.of(), Set.of(), 0L
+        );
+
+        assertEquals("active", active.activityState(now));
+        assertEquals("recent", awayRecent.activityState(now));
+        assertEquals("recent", erroredRecent.activityState(now));
+        assertEquals("inactive", stale.activityState(now));
+        assertEquals("inactive", brokenLegacy.activityState(now));
+
+        // Verify /data/players/ exposes activityState and lastActiveAt
+        HttpResponse<String> list = get("/data/players/");
+        assertEquals(200, list.statusCode());
+        JsonNode bot = MAPPER.readTree(list.body()).path("SampleBot");
+        assertEquals("active", bot.path("activityState").asText());
+        assertTrue(bot.has("lastActiveAt"));
+    }
+
+    @Test
+    void schedulerPingUpdatesLastActiveAndRejectsNonGgpHtml() throws Exception {
+        HttpServer mockBot = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockBot.createContext("/good", exchange -> {
+            byte[] out = "( ( name MockBot ) ( status available ) )".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, out.length);
+            exchange.getResponseBody().write(out);
+            exchange.close();
+        });
+        mockBot.createContext("/dead", exchange -> {
+            byte[] out = "The tunnel 8855e0ed.ngrok.io was not found".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(404, out.length);
+            exchange.getResponseBody().write(out);
+            exchange.close();
+        });
+        mockBot.start();
+        try {
+            int port = mockBot.getAddress().getPort();
+            InMemoryStore localStore = new InMemoryStore();
+            localStore.saveSchedulerState(new TiltyardStore.SchedulerState(true, false)); // paused
+            long previousActive = System.currentTimeMillis() - (2L * 24 * 3600 * 1000L);
+            localStore.savePlayer(new PlayerRecord(
+                "GoodBot", "http://127.0.0.1:" + port + "/good", true, true, false,
+                "GDLv1", "", "", "", "", "", "waiting", "", "", 0, 3, "", "", "",
+                Set.of(), Set.of(), 0L
+            ));
+            localStore.savePlayer(new PlayerRecord(
+                "DeadBot", "http://127.0.0.1:" + port + "/dead", true, true, false,
+                "GDLv1", "", "", "", "", "", "The", "", "", 0, PlayerRecord.PING_STRIKES_BEFORE_DISABLING - 1, "", "", "",
+                Set.of(), Set.of(), previousActive
+            ));
+
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", "",
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static", Set.of(), "", "", ""
+            );
+            SsrfSafeHttpClient loopbackClient = SsrfSafeHttpClient.forLoopbackTests(64 * 1024);
+            DirectMatchHost host = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), loopbackClient, new SseBroadcaster());
+            TiltyardScheduler scheduler = new TiltyardScheduler(cfg, localStore, host, loopbackClient, Optional::empty);
+
+            TiltyardScheduler.RoundResult res = scheduler.runSchedulingRound(true, java.time.Duration.ofSeconds(10));
+            assertEquals("paused", res.status());
+            assertEquals(2, res.pingedCount());
+            assertEquals(1, res.availablePlayers());
+
+            PlayerRecord goodAfter = localStore.getPlayer("GoodBot").orElseThrow();
+            assertEquals("available", goodAfter.infoStatus());
+            assertEquals(0, goodAfter.pingStrikes());
+            assertTrue(goodAfter.lastActiveAt() > 0L);
+            assertEquals("active", goodAfter.activityState(System.currentTimeMillis()));
+
+            PlayerRecord deadAfter = localStore.getPlayer("DeadBot").orElseThrow();
+            assertFalse(deadAfter.enabled());
+            assertEquals(PlayerRecord.PING_STRIKES_BEFORE_DISABLING, deadAfter.pingStrikes());
+            assertEquals(previousActive, deadAfter.lastActiveAt());
+            assertEquals("recent", deadAfter.activityState(System.currentTimeMillis()));
+        } finally {
+            mockBot.stop(0);
+        }
+    }
+
+    @Test
+    void botVsBotMatchRunsToCompletionAndUpdatesLastActive() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger startCount = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger playCount = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger stopCount = new java.util.concurrent.atomic.AtomicInteger();
+
+        HttpServer mockBot = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockBot.createContext("/bot", exchange -> {
+            String req = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)
+                .trim()
+                .toLowerCase(java.util.Locale.ROOT);
+            String reply;
+            if (req.startsWith("( start ") || req.startsWith("(start ")) {
+                startCount.incrementAndGet();
+                reply = "ready";
+            } else if (req.startsWith("( play ") || req.startsWith("(play ")) {
+                playCount.incrementAndGet();
+                reply = "( mark 1 1 )";
+            } else if (req.startsWith("( stop ") || req.startsWith("(stop ")) {
+                stopCount.incrementAndGet();
+                reply = "done";
+            } else {
+                reply = "( ( name MockBot ) ( status available ) )";
+            }
+            byte[] out = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, out.length);
+            exchange.getResponseBody().write(out);
+            exchange.close();
+        });
+        mockBot.start();
+        try {
+            int port = mockBot.getAddress().getPort();
+            String botUrl = "http://127.0.0.1:" + port + "/bot";
+            InMemoryStore localStore = new InMemoryStore();
+            localStore.savePlayer(new PlayerRecord(
+                "BotA", botUrl, true, true, false,
+                "GDLv1", "", "", "", "", "", "available", "", "", 1, 0, "", "", "",
+                Set.of(), Set.of(), 0L
+            ));
+            localStore.savePlayer(new PlayerRecord(
+                "BotB", botUrl, true, true, false,
+                "GDLv1", "", "", "", "", "", "available", "", "", 0, 0, "", "", "",
+                Set.of(), Set.of(), 0L
+            ));
+
+            JsonNode meta = MAPPER.readTree("{\"gameName\":\"OneStep\",\"rulesheet\":\"one.kif\",\"version\":0,\"numRoles\":2}");
+            String rulesheet = """
+                (role xplayer)
+                (role oplayer)
+                (init (cell 1 1 b))
+                (<= (legal xplayer (mark 1 1)) (true (cell 1 1 b)))
+                (<= (legal oplayer noop) (true (cell 1 1 b)))
+                (<= (next (cell 1 1 x)) (does xplayer (mark 1 1)))
+                (<= terminal (true (cell 1 1 x)))
+                (goal xplayer 100)
+                (goal oplayer 0)
+                """;
+            org.ggp.base.util.game.Game game = DirectMatchHost.buildGameFromRepositoryMetadata(
+                "https://games.ggp.org/base/games/onestep/v0/", meta, rulesheet, "", ""
+            );
+
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", "",
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static", Set.of(), "", "", ""
+            );
+            SsrfSafeHttpClient loopbackClient = SsrfSafeHttpClient.forLoopbackTests(64 * 1024);
+            DirectMatchHost host = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), loopbackClient, new SseBroadcaster());
+            TiltyardScheduler scheduler = new TiltyardScheduler(cfg, localStore, host, loopbackClient, Optional::empty);
+            host.setCompletionListener(scheduler::handleMatchOutcome);
+
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest(
+                    "https://games.ggp.org/base/games/onestep/v0/",
+                    List.of("tiltyard://BotA", "tiltyard://BotB"),
+                    -1, 5, 5, "tiltyard_continuous"
+                ),
+                "https://games.ggp.org/base/games/onestep/v0/",
+                game,
+                localStore.listPlayers()
+            );
+
+            DirectMatchHost.MatchOutcome outcome = host.awaitMatchCompletion(started.matchKey(), java.time.Duration.ofSeconds(10)).orElseThrow();
+            assertTrue(outcome.completed());
+            assertFalse(outcome.aborted());
+            assertEquals(1, outcome.totalSteps());
+            assertEquals(2, startCount.get());
+            assertTrue(playCount.get() >= 2);
+            assertEquals(2, stopCount.get());
+
+            PlayerRecord botAAfter = localStore.getPlayer("BotA").orElseThrow();
+            assertEquals(0, botAAfter.strikes());
+            assertTrue(botAAfter.lastActiveAt() > 0L);
+        } finally {
+            mockBot.stop(0);
+        }
     }
 
     private HttpResponse<String> get(String path) throws Exception {
