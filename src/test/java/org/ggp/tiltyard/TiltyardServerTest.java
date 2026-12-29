@@ -40,6 +40,35 @@ class TiltyardServerTest {
         final Map<String, PlayerRecord> players = new ConcurrentHashMap<>();
         final Map<String, TournamentRecord> tournaments = new ConcurrentHashMap<>();
         SchedulerState scheduler = SchedulerState.pausedDefault();
+        String leaseOwner = "";
+        long leaseExpiresAtMs = 0L;
+
+        @Override
+        public synchronized boolean tryAcquireSchedulingLease(String ownerId, long nowMs, long ttlMs) {
+            if (!leaseOwner.isEmpty() && !leaseOwner.equals(ownerId) && leaseExpiresAtMs > nowMs) {
+                return false;
+            }
+            this.leaseOwner = ownerId;
+            this.leaseExpiresAtMs = nowMs + ttlMs;
+            return true;
+        }
+
+        @Override
+        public synchronized boolean renewSchedulingLease(String ownerId, long nowMs, long ttlMs) {
+            if (!ownerId.equals(this.leaseOwner)) {
+                return false;
+            }
+            this.leaseExpiresAtMs = nowMs + ttlMs;
+            return true;
+        }
+
+        @Override
+        public synchronized void releaseSchedulingLease(String ownerId) {
+            if (ownerId.equals(this.leaseOwner)) {
+                this.leaseOwner = "";
+                this.leaseExpiresAtMs = 0L;
+            }
+        }
 
         @Override
         public List<PlayerRecord> listPlayers() {
@@ -1207,6 +1236,37 @@ class TiltyardServerTest {
         } finally {
             stubSpectator.stop(0);
         }
+    }
+
+    @Test
+    void schedulerRespectsDistributedLeaseAndReleasesOnCompletion() {
+        InMemoryStore leaseStore = new InMemoryStore();
+        leaseStore.saveSchedulerState(new TiltyardStore.SchedulerState(false, false));
+        TiltyardConfig cfg = new TiltyardConfig(
+            0, "ggp-apollo-hrd", "https://games.ggp.org/base/", "",
+            "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+            "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+            1000, 1000, 1, "/nonexistent-static", Set.of(), "", "", ""
+        );
+        DirectMatchHost host = new DirectMatchHost(
+            cfg, SigningKeyProvider.forTests(null), new SsrfSafeHttpClient(), new SseBroadcaster()
+        );
+        TiltyardScheduler scheduler = new TiltyardScheduler(
+            cfg, leaseStore, host, new SsrfSafeHttpClient(), Optional::empty
+        );
+
+        long now = System.currentTimeMillis();
+        assertTrue(leaseStore.tryAcquireSchedulingLease("other-instance", now, 60_000L));
+        TiltyardScheduler.RoundResult blocked = scheduler.runSchedulingRound(false, java.time.Duration.ofSeconds(10));
+        assertEquals("busy", blocked.status());
+        assertEquals("other-instance", leaseStore.leaseOwner);
+
+        // Once the other lease expires, scheduler acquires it, runs, and releases it cleanly.
+        leaseStore.leaseExpiresAtMs = now - 1_000L;
+        TiltyardScheduler.RoundResult unblocked = scheduler.runSchedulingRound(false, java.time.Duration.ofSeconds(10));
+        assertEquals("idle", unblocked.status());
+        assertEquals("", leaseStore.leaseOwner);
+        host.shutdownGracefully(java.time.Duration.ofSeconds(1));
     }
 
     private HttpResponse<String> get(String path) throws Exception {

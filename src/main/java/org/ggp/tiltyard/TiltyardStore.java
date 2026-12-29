@@ -23,6 +23,17 @@ public interface TiltyardStore {
 
     void saveSchedulerState(SchedulerState state);
 
+    default boolean tryAcquireSchedulingLease(String ownerId, long nowMs, long ttlMs) {
+        return true;
+    }
+
+    default boolean renewSchedulingLease(String ownerId, long nowMs, long ttlMs) {
+        return true;
+    }
+
+    default void releaseSchedulingLease(String ownerId) {
+    }
+
     record SchedulerState(boolean isDrained, boolean isDrainedExceptTournament) {
         public static SchedulerState pausedDefault() {
             return new SchedulerState(true, false);

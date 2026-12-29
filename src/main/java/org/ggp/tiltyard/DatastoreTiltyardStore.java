@@ -1,12 +1,14 @@
 package org.ggp.tiltyard;
 
 import com.google.cloud.datastore.Datastore;
+import com.google.cloud.datastore.DatastoreException;
 import com.google.cloud.datastore.Entity;
 import com.google.cloud.datastore.Key;
 import com.google.cloud.datastore.ListValue;
 import com.google.cloud.datastore.Query;
 import com.google.cloud.datastore.QueryResults;
 import com.google.cloud.datastore.StringValue;
+import com.google.cloud.datastore.Transaction;
 import com.google.cloud.datastore.Value;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -25,6 +27,8 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
     public static final String TOURNAMENT_KIND = "TournamentData";
     public static final String SCHEDULER_KIND = "SchedulerConfig";
     public static final String SCHEDULER_KEY = "SchedulerConfig";
+    public static final String SCHEDULER_LEASE_KIND = "SchedulerLease";
+    public static final String SCHEDULER_LEASE_KEY = "default";
 
     private final Datastore datastore;
 
@@ -140,6 +144,96 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
             .set("isDrainedExceptTournament", state.isDrainedExceptTournament())
             .build();
         datastore.put(entity);
+    }
+
+    @Override
+    public boolean tryAcquireSchedulingLease(String ownerId, long nowMs, long ttlMs) {
+        if (ownerId == null || ownerId.isBlank() || ttlMs <= 0L) {
+            return false;
+        }
+        Transaction tx = datastore.newTransaction();
+        try {
+            Key key = datastore.newKeyFactory().setKind(SCHEDULER_LEASE_KIND).newKey(SCHEDULER_LEASE_KEY);
+            Entity existing = tx.get(key);
+            if (existing != null) {
+                String existingOwner = DatastoreClients.getStringOrDefault(existing, "ownerId", "");
+                long expiresAtMs = DatastoreClients.getLongOrDefault(existing, "expiresAtMs", 0L);
+                if (!ownerId.equals(existingOwner) && expiresAtMs > nowMs) {
+                    tx.rollback();
+                    return false;
+                }
+            }
+            Entity updated = Entity.newBuilder(key)
+                .set("ownerId", ownerId)
+                .set("acquiredAtMs", nowMs)
+                .set("expiresAtMs", nowMs + ttlMs)
+                .build();
+            tx.put(updated);
+            tx.commit();
+            return true;
+        } catch (DatastoreException e) {
+            if (tx.isActive()) {
+                tx.rollback();
+            }
+            return false;
+        }
+    }
+
+    @Override
+    public boolean renewSchedulingLease(String ownerId, long nowMs, long ttlMs) {
+        if (ownerId == null || ownerId.isBlank() || ttlMs <= 0L) {
+            return false;
+        }
+        Transaction tx = datastore.newTransaction();
+        try {
+            Key key = datastore.newKeyFactory().setKind(SCHEDULER_LEASE_KIND).newKey(SCHEDULER_LEASE_KEY);
+            Entity existing = tx.get(key);
+            if (existing == null) {
+                tx.rollback();
+                return false;
+            }
+            String existingOwner = DatastoreClients.getStringOrDefault(existing, "ownerId", "");
+            if (!ownerId.equals(existingOwner)) {
+                tx.rollback();
+                return false;
+            }
+            long acquiredAtMs = DatastoreClients.getLongOrDefault(existing, "acquiredAtMs", nowMs);
+            Entity updated = Entity.newBuilder(key)
+                .set("ownerId", ownerId)
+                .set("acquiredAtMs", acquiredAtMs)
+                .set("expiresAtMs", nowMs + ttlMs)
+                .build();
+            tx.put(updated);
+            tx.commit();
+            return true;
+        } catch (DatastoreException e) {
+            if (tx.isActive()) {
+                tx.rollback();
+            }
+            return false;
+        }
+    }
+
+    @Override
+    public void releaseSchedulingLease(String ownerId) {
+        if (ownerId == null || ownerId.isBlank()) {
+            return;
+        }
+        Transaction tx = datastore.newTransaction();
+        try {
+            Key key = datastore.newKeyFactory().setKind(SCHEDULER_LEASE_KIND).newKey(SCHEDULER_LEASE_KEY);
+            Entity existing = tx.get(key);
+            if (existing != null && ownerId.equals(DatastoreClients.getStringOrDefault(existing, "ownerId", ""))) {
+                tx.delete(key);
+                tx.commit();
+            } else {
+                tx.rollback();
+            }
+        } catch (DatastoreException e) {
+            if (tx.isActive()) {
+                tx.rollback();
+            }
+        }
     }
 
     private static PlayerRecord fromPlayerEntity(Entity e) {

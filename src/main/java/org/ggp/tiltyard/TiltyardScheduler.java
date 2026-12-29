@@ -20,11 +20,15 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import org.ggp.base.server.request.RequestBuilder;
 import org.ggp.base.util.presence.InfoResponse;
 import org.ggp.cloud.http.SsrfSafeHttpClient;
+import org.ggp.cloud.security.CryptoTokens;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,6 +45,8 @@ public final class TiltyardScheduler {
     private static final int MAX_MATCHES_PER_ROUND = 2;
     private static final int DEFAULT_START_CLOCK_SECONDS = 10;
     private static final int DEFAULT_PLAY_CLOCK_SECONDS = 5;
+    private static final long LEASE_TTL_MS = 90_000L;
+    private static final long LEASE_RENEW_SECONDS = 30L;
 
     /**
      * Curated game categories from the classic Tiltyard scheduler that complete reliably
@@ -63,6 +69,11 @@ public final class TiltyardScheduler {
     private final Supplier<Optional<JsonNode>> gamesMetadataSupplier;
     private final Random random;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ScheduledExecutorService leaseRenewer = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "tiltyard-lease-renewer");
+        t.setDaemon(true);
+        return t;
+    });
     private final ReentrantLock roundLock = new ReentrantLock();
 
     public record PingOutcome(
@@ -282,7 +293,34 @@ public final class TiltyardScheduler {
             );
         }
         try {
-            return runSchedulingRoundLocked(awaitCompletion, maxMatchDuration);
+            String leaseOwner = CryptoTokens.generateToken(16);
+            if (!store.tryAcquireSchedulingLease(leaseOwner, System.currentTimeMillis(), LEASE_TTL_MS)) {
+                TiltyardStore.SchedulerState state = store.getSchedulerState();
+                return new RoundResult(
+                    "busy",
+                    "Another scheduling round is already running on another instance.",
+                    state.isDrained(),
+                    state.isDrainedExceptTournament(),
+                    0,
+                    0,
+                    0,
+                    matchHost.activeMatchCount(),
+                    List.of()
+                );
+            }
+            ScheduledFuture<?> renewal = leaseRenewer.scheduleAtFixedRate(() -> {
+                try {
+                    store.renewSchedulingLease(leaseOwner, System.currentTimeMillis(), LEASE_TTL_MS);
+                } catch (Throwable t) {
+                    LOG.warn("Failed renewing scheduling lease: {}", t.getMessage());
+                }
+            }, LEASE_RENEW_SECONDS, LEASE_RENEW_SECONDS, TimeUnit.SECONDS);
+            try {
+                return runSchedulingRoundLocked(awaitCompletion, maxMatchDuration);
+            } finally {
+                renewal.cancel(false);
+                store.releaseSchedulingLease(leaseOwner);
+            }
         } finally {
             roundLock.unlock();
         }
