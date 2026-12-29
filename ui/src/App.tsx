@@ -1839,22 +1839,22 @@ export function App() {
                   ? 'No players owned by your account yet. Click "+ Register Player" to add one.'
                   : 'No players match your filter.'
               }
-              defaultSort={{ key: 'elo', direction: 'desc' }}
+              defaultSort={{ key: 'agon', direction: 'desc' }}
               priorityComparator={(a, b, sort) => {
                 if (!activeFirst || sort?.key === 'status') return 0;
                 const rank = (s: PlayerActivityStatus) => (s === 'active' ? 0 : s === 'recent' ? 1 : 2);
                 return rank(a.activityStatus) - rank(b.activityStatus);
               }}
               tieBreakComparator={(a, b) => {
-                if (a.elo !== b.elo) {
-                  if (a.elo == null) return 1;
-                  if (b.elo == null) return -1;
-                  return b.elo - a.elo;
-                }
                 if (a.agon !== b.agon) {
                   if (a.agon == null) return 1;
                   if (b.agon == null) return -1;
                   return b.agon - a.agon;
+                }
+                if (a.elo !== b.elo) {
+                  if (a.elo == null) return 1;
+                  if (b.elo == null) return -1;
+                  return b.elo - a.elo;
                 }
                 return a.name.localeCompare(b.name);
               }}
@@ -1907,15 +1907,6 @@ export function App() {
                   )
                 },
                 {
-                  key: 'elo',
-                  header: 'Elo',
-                  align: 'end',
-                  sortValue: (p) => p.elo,
-                  sortType: 'number',
-                  defaultSortDirection: 'desc',
-                  render: (p) => (p.elo != null ? formatElo(p.elo) : '—')
-                },
-                {
                   key: 'agon',
                   header: 'Agon',
                   align: 'end',
@@ -1923,6 +1914,15 @@ export function App() {
                   sortType: 'number',
                   defaultSortDirection: 'desc',
                   render: (p) => (p.agon != null ? p.agon.toFixed(3) : '—')
+                },
+                {
+                  key: 'elo',
+                  header: 'Elo',
+                  align: 'end',
+                  sortValue: (p) => p.elo,
+                  sortType: 'number',
+                  defaultSortDirection: 'desc',
+                  render: (p) => (p.elo != null ? formatElo(p.elo) : '—')
                 },
                 {
                   key: 'gdl',
@@ -1935,7 +1935,8 @@ export function App() {
                 {
                   key: 'status',
                   header: 'Status',
-                  sortValue: (p) => (p.isEnabled ? `0:${p.statusLabel}` : `1:${p.statusLabel}`),
+                  sortValue: (p) =>
+                    `${p.activityStatus === 'active' ? 0 : p.activityStatus === 'recent' ? 1 : 2}:${p.statusLabel}`,
                   sortType: 'text',
                   defaultSortDirection: 'asc',
                   render: (p) => <StatusBadge tone={toneForPlayerStatus(p)} label={p.statusLabel} />
