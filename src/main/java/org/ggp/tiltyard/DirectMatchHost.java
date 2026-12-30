@@ -64,10 +64,15 @@ public final class DirectMatchHost {
     private static final Duration FINISHED_SNAPSHOT_TTL = Duration.ofHours(1);
     private static final Duration DEFAULT_IDLE_MATCH_TIMEOUT = Duration.ofMinutes(30);
     private static final int MATCHES_BETWEEN_POOL_DRAINS = 2;
-    private static final int MAX_MATCH_STEPS = 200;
+    private static final int MAX_MATCH_STEPS = 400;
     private static final int MIN_CLOCK_SECONDS = 2;
     private static final int MAX_START_CLOCK_SECONDS = 120;
     private static final int MAX_PLAY_CLOCK_SECONDS = 60;
+    private static final int START_CLOCK_GRACE_SECONDS = 3;
+    private static final int PLAY_CLOCK_GRACE_SECONDS = 3;
+    private static final Duration TERMINAL_BOT_TIMEOUT = Duration.ofSeconds(4);
+    private static final int BOT_MAX_RESPONSE_BYTES = 64 * 1024;
+    private static final int MAX_ERROR_SNIPPET_CHARS = 120;
 
     private record FinishedMatchRecord(ObjectNode snapshot, ObjectNode summary, Instant finishedAt) {}
 
@@ -539,8 +544,8 @@ public final class DirectMatchHost {
 
     /**
      * Waits up to {@code timeout} for a match (and its final spectator publish) to finish.
-     * If the deadline expires while still running, aborts the match cleanly so Cloud Run
-     * requests never hang indefinitely.
+     * If the wait window elapses while the match is still running, leaves the match running
+     * instead of aborting it and returns a current outcome snapshot.
      */
     public Optional<MatchOutcome> awaitMatchCompletion(String matchKey, Duration timeout) {
         ActiveMatch active = activeMatches.get(matchKey);
@@ -551,13 +556,17 @@ public final class DirectMatchHost {
             MatchOutcome outcome = active.finishedFuture.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
             return Optional.of(outcome);
         } catch (TimeoutException e) {
-            LOG.warn("Scheduled match {} exceeded deadline ({}s); aborting cleanly.", active.matchId, timeout.toSeconds());
-            abortMatch(matchKey, "", true);
-            try {
-                return Optional.of(active.finishedFuture.get(10, TimeUnit.SECONDS));
-            } catch (Exception ignored) {
-                return Optional.of(buildOutcome(active));
+            int currentStep;
+            synchronized (active) {
+                currentStep = active.match.getMoveHistory().size();
             }
+            LOG.warn(
+                "Wait window ({}s) elapsed for match {} at step {}; leaving match running rather than aborting.",
+                timeout.toSeconds(),
+                active.matchId,
+                currentStep
+            );
+            return Optional.of(buildOutcome(active));
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -569,6 +578,7 @@ public final class DirectMatchHost {
     private void runStartAndBotLoop(ActiveMatch active) {
         List<Role> roles = active.machine.getRoles();
         List<CompletableFuture<Void>> startFutures = new ArrayList<>();
+        Duration startTimeout = Duration.ofSeconds(active.match.getStartClock() + START_CLOCK_GRACE_SECONDS);
         for (int i = 0; i < roles.size(); i++) {
             final int seat = i;
             String url = active.playerUrls.get(seat);
@@ -583,20 +593,26 @@ public final class DirectMatchHost {
                 active.match.getPlayClock(),
                 active.match.getGdlScrambler()
             );
-            Duration startTimeout = Duration.ofSeconds(Math.max(5, Math.min(30, active.match.getStartClock() + 5)));
-            startFutures.add(CompletableFuture.runAsync(() -> {
+            CompletableFuture<Void> startFuture = CompletableFuture.runAsync(() -> {
                 try {
                     httpClient.post(
                         URI.create(url),
                         "text/plain",
                         req.getBytes(StandardCharsets.UTF_8),
                         Map.of(),
-                        startTimeout
+                        startTimeout,
+                        BOT_MAX_RESPONSE_BYTES
                     );
                 } catch (Exception e) {
                     LOG.warn("START request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
                 }
-            }, executor));
+            }, executor)
+                .orTimeout(startTimeout.toMillis() + 500L, TimeUnit.MILLISECONDS)
+                .exceptionally(ex -> {
+                    LOG.warn("START request timed out for match {} seat {}: {}", active.matchKey, seat, ex.getMessage());
+                    return null;
+                });
+            startFutures.add(startFuture);
         }
         CompletableFuture.allOf(startFutures.toArray(new CompletableFuture[0])).join();
         synchronized (active) {
@@ -623,6 +639,7 @@ public final class DirectMatchHost {
                 List<Integer> waitingBots = new ArrayList<>();
                 synchronized (active) {
                     if (active.aborted || active.match.isCompleted()) {
+                        active.advancing = false;
                         break;
                     }
                     step = active.match.getMoveHistory().size();
@@ -632,16 +649,27 @@ public final class DirectMatchHost {
                         }
                     }
                     if (waitingBots.isEmpty()) {
+                        active.advancing = false;
                         break;
                     }
                     lastMoves = step == 0 ? null : toMoveList(active, active.match.getMoveHistory().get(step - 1));
                 }
 
                 String playReq = RequestBuilder.getPlayRequest(active.matchId, lastMoves, active.match.getGdlScrambler());
+                Duration playTimeout = Duration.ofSeconds(active.match.getPlayClock() + PLAY_CLOCK_GRACE_SECONDS);
                 List<CompletableFuture<BotMoveFetch>> futures = new ArrayList<>(waitingBots.size());
                 for (int seat : waitingBots) {
                     String botUrl = active.playerUrls.get(seat);
-                    futures.add(CompletableFuture.supplyAsync(() -> fetchBotMove(active, seat, botUrl, playReq), executor));
+                    futures.add(
+                        CompletableFuture.supplyAsync(
+                            () -> fetchBotMove(active, seat, botUrl, playReq, playTimeout),
+                            executor
+                        ).completeOnTimeout(
+                            new BotMoveFetch(seat, null, "TO"),
+                            playTimeout.toMillis() + 500L,
+                            TimeUnit.MILLISECONDS
+                        )
+                    );
                 }
                 List<BotMoveFetch> responses = futures.stream().map(CompletableFuture::join).toList();
 
@@ -682,16 +710,22 @@ public final class DirectMatchHost {
                         snapshot = buildPublicSnapshotLocked(active);
                         completed = active.match.isCompleted();
                         abortedNow = active.aborted;
+                        if (completed || abortedNow) {
+                            active.advancing = false;
+                        }
                     } else if (active.aborted) {
                         snapshot = buildPublicSnapshotLocked(active);
                         abortedNow = true;
+                        active.advancing = false;
                     } else {
+                        active.advancing = false;
                         break;
                     }
                 }
                 if (snapshot != null) {
                     sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
                     if (completed || abortedNow) {
+                        publishNow(active);
                         if (completed) {
                             List<Move> finalMoves;
                             synchronized (active) {
@@ -702,7 +736,6 @@ public final class DirectMatchHost {
                         } else {
                             sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
                         }
-                        publishNow(active);
                         notifyFinishedIfTerminal(active);
                         break;
                     } else {
@@ -720,17 +753,17 @@ public final class DirectMatchHost {
         }
     }
 
-    private BotMoveFetch fetchBotMove(ActiveMatch active, int seat, String botUrl, String playReq) {
+    private BotMoveFetch fetchBotMove(ActiveMatch active, int seat, String botUrl, String playReq, Duration playTimeout) {
         String chosenMove = null;
         String error = "";
         try {
-            Duration playTimeout = Duration.ofSeconds(Math.max(4, Math.min(30, active.match.getPlayClock() + 4)));
             SsrfSafeHttpClient.HttpResult resp = httpClient.post(
                 URI.create(botUrl),
                 "text/plain",
                 playReq.getBytes(StandardCharsets.UTF_8),
                 Map.of(),
-                playTimeout
+                playTimeout,
+                BOT_MAX_RESPONSE_BYTES
             );
             if (resp.statusCode() == 200) {
                 String raw = resp.bodyUtf8().trim();
@@ -741,20 +774,50 @@ public final class DirectMatchHost {
                         if (active.machine.getLegalMoves(active.currentState(), active.machine.getRoles().get(seat)).contains(m)) {
                             chosenMove = m.toString();
                         } else {
-                            error = "IL " + raw;
+                            error = "IL " + sanitizeErrorSnippet(raw);
                         }
                     }
-                } catch (Exception parseErr) {
-                    error = "IL " + raw;
+                } catch (Exception | StackOverflowError parseErr) {
+                    error = "IL " + sanitizeErrorSnippet(raw);
                 }
             } else {
                 error = "CE HTTP " + resp.statusCode();
             }
-        } catch (Exception e) {
+        } catch (java.net.http.HttpTimeoutException e) {
             error = "TO";
+            LOG.warn("PLAY request timed out for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+        } catch (Exception e) {
+            error = "CE";
             LOG.warn("PLAY request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
         }
         return new BotMoveFetch(seat, chosenMove, error);
+    }
+
+    private static String sanitizeErrorSnippet(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), MAX_ERROR_SNIPPET_CHARS + 3));
+        boolean prevSpace = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                if (!prevSpace && sb.length() > 0) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(c);
+                prevSpace = false;
+            }
+            if (sb.length() >= MAX_ERROR_SNIPPET_CHARS) {
+                if (i + 1 < raw.length()) {
+                    sb.append("...");
+                }
+                break;
+            }
+        }
+        return sb.toString().trim();
     }
 
     private void sendTerminalBotMessage(ActiveMatch active, String body) {
@@ -763,19 +826,23 @@ public final class DirectMatchHost {
             if (url == null || url.isBlank()) {
                 continue;
             }
-            futures.add(CompletableFuture.runAsync(() -> {
+            CompletableFuture<Void> terminalFuture = CompletableFuture.runAsync(() -> {
                 try {
                     httpClient.post(
                         URI.create(url),
                         "text/plain",
                         body.getBytes(StandardCharsets.UTF_8),
                         Map.of(),
-                        Duration.ofSeconds(5)
+                        TERMINAL_BOT_TIMEOUT,
+                        BOT_MAX_RESPONSE_BYTES
                     );
                 } catch (Exception e) {
                     LOG.debug("Terminal bot message failed for {}: {}", active.matchKey, e.getMessage());
                 }
-            }, executor));
+            }, executor)
+                .orTimeout(TERMINAL_BOT_TIMEOUT.toMillis() + 500L, TimeUnit.MILLISECONDS)
+                .exceptionally(ex -> null);
+            futures.add(terminalFuture);
         }
         CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
     }

@@ -47,6 +47,7 @@ public final class TiltyardScheduler {
     private static final int DEFAULT_PLAY_CLOCK_SECONDS = 5;
     private static final long LEASE_TTL_MS = 90_000L;
     private static final long LEASE_RENEW_SECONDS = 30L;
+    static final Duration DEFAULT_AWAIT_MATCH_DURATION = Duration.ofSeconds(1680);
 
     /**
      * Curated game categories from the classic Tiltyard scheduler that complete reliably
@@ -348,7 +349,10 @@ public final class TiltyardScheduler {
                 continue;
             }
             if (p.pingable()) {
-                pingFutures.add(CompletableFuture.supplyAsync(() -> pingAndPersistPlayer(p, true).updated(), executor));
+                pingFutures.add(
+                    CompletableFuture.supplyAsync(() -> pingAndPersistPlayer(p, true).updated(), executor)
+                        .completeOnTimeout(p, 8, TimeUnit.SECONDS)
+                );
             }
         }
         int pingedCount = pingFutures.size();
@@ -498,7 +502,7 @@ public final class TiltyardScheduler {
         // 3. Optionally wait for started matches to finish & publish (keeps Cloud Run CPU active!)
         List<ScheduledMatchSummary> summaries;
         if (awaitCompletion) {
-            Duration timeout = maxMatchDuration == null ? Duration.ofSeconds(480) : maxMatchDuration;
+            Duration timeout = maxMatchDuration == null ? DEFAULT_AWAIT_MATCH_DURATION : maxMatchDuration;
             List<CompletableFuture<ScheduledMatchSummary>> waitFutures = started.stream()
                 .map(h -> CompletableFuture.supplyAsync(() -> {
                     Optional<DirectMatchHost.MatchOutcome> outcomeOpt = matchHost.awaitMatchCompletion(h.matchKey(), timeout);

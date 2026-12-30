@@ -1472,8 +1472,236 @@ class TiltyardServerTest {
             ).orElseThrow();
             long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             assertTrue(outcome.completed(), "Expected match to complete after PLAY timeout fallback");
-            // playClock=1 clamps to MIN_CLOCK_SECONDS=2, so playTimeout = 2+4 = 6s (overrides 5s default and stays <30s).
-            assertTrue(elapsedMs >= 5_000L && elapsedMs < 11_000L, "Expected ~6s timeout, got " + elapsedMs + "ms");
+            // playClock=1 clamps to MIN_CLOCK_SECONDS=2, so playTimeout = 2+3 = 5s (stays well under 15s stall).
+            assertTrue(elapsedMs >= 4_500L && elapsedMs < 9_000L, "Expected ~5s timeout, got " + elapsedMs + "ms");
+            host.shutdownGracefully(java.time.Duration.ofSeconds(1));
+        } finally {
+            stubBot.stop(0);
+            botExec.shutdownNow();
+        }
+    }
+
+    @Test
+    void matchContinuesAndCompletesDespiteMisbehavingPlayer() throws Exception {
+        var botExec = java.util.concurrent.Executors.newCachedThreadPool();
+        var stubBot = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        stubBot.setExecutor(botExec);
+        var chaosPlayCount = new java.util.concurrent.atomic.AtomicInteger();
+        var capturedMatchJson = new java.util.concurrent.atomic.AtomicReference<String>();
+
+        stubBot.createContext("/good", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String reply = body.contains("START") ? "ready" : body.contains("STOP") ? "done" : "noop";
+            byte[] resp = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        stubBot.createContext("/chaos", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            try {
+                if (body.contains("START")) {
+                    Thread.sleep(10_000L);
+                    byte[] resp = "ready".getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, resp.length);
+                    exchange.getResponseBody().write(resp);
+                } else if (body.contains("PLAY")) {
+                    int turn = chaosPlayCount.incrementAndGet();
+                    if (turn == 1) {
+                        // Slow-drip body hang: headers arrive immediately, body stalls past playClock + grace.
+                        exchange.getResponseHeaders().add("Content-Type", "text/plain");
+                        exchange.sendResponseHeaders(200, 0);
+                        var os = exchange.getResponseBody();
+                        os.write('(');
+                        os.flush();
+                        Thread.sleep(15_000L);
+                        os.write(')');
+                        os.flush();
+                    } else if (turn == 2) {
+                        byte[] resp = "server boom".getBytes(StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(500, resp.length);
+                        exchange.getResponseBody().write(resp);
+                    } else {
+                        byte[] resp = ("(".repeat(5000) + "junk").getBytes(StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(200, resp.length);
+                        exchange.getResponseBody().write(resp);
+                    }
+                } else if (body.contains("STOP")) {
+                    Thread.sleep(10_000L);
+                    byte[] resp = "done".getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, resp.length);
+                    exchange.getResponseBody().write(resp);
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (java.io.IOException ignored) {
+                // Client timed out and closed socket as expected
+            } finally {
+                exchange.close();
+            }
+        });
+        stubBot.createContext("/spectator/", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            for (String part : body.split("&")) {
+                if (part.startsWith("DATA=")) {
+                    capturedMatchJson.set(java.net.URLDecoder.decode(part.substring(5), StandardCharsets.UTF_8));
+                }
+            }
+            byte[] ok = "chaos-match-key".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, ok.length);
+            exchange.getResponseBody().write(ok);
+            exchange.close();
+        });
+        stubBot.start();
+        try {
+            String base = "http://127.0.0.1:" + stubBot.getAddress().getPort();
+            String rulesheet = """
+                (role goodplayer)
+                (role chaosplayer)
+                (init (step 0))
+                (<= (legal goodplayer noop) (true (step ?s)) (distinct ?s 3))
+                (<= (legal chaosplayer a) (true (step ?s)) (distinct ?s 3))
+                (<= (legal chaosplayer b) (true (step ?s)) (distinct ?s 3))
+                (<= (next (step 1)) (true (step 0)))
+                (<= (next (step 2)) (true (step 1)))
+                (<= (next (step 3)) (true (step 2)))
+                (<= terminal (true (step 3)))
+                (goal goodplayer 100)
+                (goal chaosplayer 0)
+                """;
+            var game = org.ggp.base.util.game.Game.createEphemeralGame(
+                org.ggp.base.util.game.Game.preprocessRulesheet(rulesheet)
+            );
+            SsrfSafeHttpClient loopbackClient = SsrfSafeHttpClient.forLoopbackTests(1024 * 1024);
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", base + "/spectator/",
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static",
+                Set.of(), "", "", "", ""
+            );
+            long now = System.currentTimeMillis();
+            PlayerRecord goodBot = new PlayerRecord(
+                "GoodBot", base + "/good", true, true, false, "GDLv1",
+                "", "", "", "", "", "available", "", "", 0, 0, "", "", "",
+                Set.of(), Set.of(), now
+            );
+            PlayerRecord chaosBot = new PlayerRecord(
+                "ChaosBot", base + "/chaos", true, true, false, "GDLv1",
+                "", "", "", "", "", "available", "", "", 0, 0, "", "", "",
+                Set.of(), Set.of(), now
+            );
+            DirectMatchHost host = new DirectMatchHost(
+                cfg, SigningKeyProvider.forTests(null), loopbackClient, new SseBroadcaster()
+            );
+            long t0 = System.nanoTime();
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest(
+                    "https://games.ggp.org/base/games/chaos/v0/",
+                    List.of("tiltyard://GoodBot", "tiltyard://ChaosBot"),
+                    -1, 2, 2, "test"
+                ),
+                "https://games.ggp.org/base/games/chaos/v0/",
+                game,
+                List.of(goodBot, chaosBot)
+            );
+            DirectMatchHost.MatchOutcome outcome = host.awaitMatchCompletion(
+                started.matchKey(), java.time.Duration.ofSeconds(30)
+            ).orElseThrow();
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+            assertTrue(outcome.completed(), "Expected match to complete despite misbehaving player");
+            assertFalse(outcome.aborted(), "Expected match not to abort");
+            assertEquals(3, outcome.totalSteps());
+            assertEquals(3, outcome.legalMoveCounts().get(0));
+            assertEquals(0, outcome.legalMoveCounts().get(1));
+            assertTrue(elapsedMs < 20_000L, "Expected strict clock enforcement (<20s), took " + elapsedMs + "ms");
+
+            String matchJson = capturedMatchJson.get();
+            assertTrue(matchJson != null && !matchJson.isBlank(), "Expected completed match JSON published to spectator");
+            JsonNode published = MAPPER.readTree(matchJson);
+            assertTrue(published.path("isCompleted").asBoolean());
+            assertFalse(published.path("isAborted").asBoolean());
+            JsonNode errors = published.path("errors");
+            assertEquals(4, errors.size()); // initial empty + 3 turns
+            assertEquals("TO", errors.get(1).get(1).asText());
+            assertEquals("CE HTTP 500", errors.get(2).get(1).asText());
+            String illegalErr = errors.get(3).get(1).asText();
+            assertTrue(illegalErr.startsWith("IL "), "Expected IL error, got: " + illegalErr);
+            assertTrue(illegalErr.length() <= 130, "Expected truncated IL error, got length " + illegalErr.length());
+
+            host.shutdownGracefully(java.time.Duration.ofSeconds(1));
+        } finally {
+            stubBot.stop(0);
+            botExec.shutdownNow();
+        }
+    }
+
+    @Test
+    void awaitMatchCompletionDoesNotAbortRunningMatchOnWaitTimeout() throws Exception {
+        var botExec = java.util.concurrent.Executors.newCachedThreadPool();
+        var stubBot = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        stubBot.setExecutor(botExec);
+        stubBot.createContext("/", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            try {
+                if (body.contains("PLAY")) {
+                    Thread.sleep(800L);
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            String reply = body.contains("START") ? "ready" : body.contains("STOP") ? "done" : "(mark 1 1)";
+            byte[] resp = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        stubBot.start();
+        try {
+            String botUrl = "http://127.0.0.1:" + stubBot.getAddress().getPort() + "/";
+            String rulesheet = "(role xplayer)\n(init (cell 1 1 b))\n(<= (legal xplayer (mark 1 1)) (true (cell 1 1 b)))\n(<= (next (cell 1 1 x)) (does xplayer (mark 1 1)))\n(<= terminal (true (cell 1 1 x)))\n(<= (goal xplayer 100) (true (cell 1 1 x)))\n";
+            var game = org.ggp.base.util.game.Game.createEphemeralGame(
+                org.ggp.base.util.game.Game.preprocessRulesheet(rulesheet)
+            );
+            SsrfSafeHttpClient loopbackClient = SsrfSafeHttpClient.forLoopbackTests(1024 * 1024);
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", "",
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static",
+                Set.of(), "", "", "", ""
+            );
+            PlayerRecord bot = new PlayerRecord(
+                "WaitBot", botUrl, true, true, false, "GDLv1",
+                "", "", "", "", "", "available", "", "", 0, 0, "", "", "",
+                Set.of(), Set.of(), System.currentTimeMillis()
+            );
+            DirectMatchHost host = new DirectMatchHost(
+                cfg, SigningKeyProvider.forTests(null), loopbackClient, new SseBroadcaster()
+            );
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest(
+                    "https://games.ggp.org/base/games/mini/v0/",
+                    List.of("tiltyard://WaitBot"),
+                    -1, 2, 2, "test"
+                ),
+                "https://games.ggp.org/base/games/mini/v0/",
+                game,
+                List.of(bot)
+            );
+
+            DirectMatchHost.MatchOutcome intermediate = host.awaitMatchCompletion(
+                started.matchKey(), java.time.Duration.ofMillis(100)
+            ).orElseThrow();
+            assertFalse(intermediate.completed(), "Expected match still running after short wait window");
+            assertFalse(intermediate.aborted(), "Expected short wait window NOT to abort the match");
+
+            DirectMatchHost.MatchOutcome finalOutcome = host.awaitMatchCompletion(
+                started.matchKey(), java.time.Duration.ofSeconds(10)
+            ).orElseThrow();
+            assertTrue(finalOutcome.completed(), "Expected match to finish cleanly after waiting again");
+            assertFalse(finalOutcome.aborted(), "Expected match not to abort");
             host.shutdownGracefully(java.time.Duration.ofSeconds(1));
         } finally {
             stubBot.stop(0);

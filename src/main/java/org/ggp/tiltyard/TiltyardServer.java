@@ -1425,7 +1425,7 @@ public final class TiltyardServer {
                 await = false;
             }
         }
-        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(await, Duration.ofSeconds(480));
+        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(await, TiltyardScheduler.DEFAULT_AWAIT_MATCH_DURATION);
         ctx.contentType("application/json; charset=utf-8").result(result.toJson().toString());
     }
 
@@ -1441,7 +1441,7 @@ public final class TiltyardServer {
                 .result("{\"error\":\"Unauthorized\"}");
             return;
         }
-        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(true, Duration.ofSeconds(480));
+        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(true, TiltyardScheduler.DEFAULT_AWAIT_MATCH_DURATION);
         ctx.contentType("application/json; charset=utf-8").result(result.toJson().toString());
     }
 
