@@ -74,7 +74,12 @@ public final class DirectMatchHost {
     private static final int BOT_MAX_RESPONSE_BYTES = 64 * 1024;
     private static final int MAX_ERROR_SNIPPET_CHARS = 120;
 
-    private record FinishedMatchRecord(ObjectNode snapshot, ObjectNode summary, Instant finishedAt) {}
+    private record FinishedMatchRecord(
+        ObjectNode snapshot,
+        ObjectNode summary,
+        MatchOutcome outcome,
+        Instant finishedAt
+    ) {}
 
     private final TiltyardConfig config;
     private final SigningKeyProvider keyProvider;
@@ -550,7 +555,8 @@ public final class DirectMatchHost {
     public Optional<MatchOutcome> awaitMatchCompletion(String matchKey, Duration timeout) {
         ActiveMatch active = activeMatches.get(matchKey);
         if (active == null) {
-            return Optional.empty();
+            FinishedMatchRecord finished = finishedSnapshots.get(matchKey);
+            return finished != null ? Optional.of(finished.outcome()) : Optional.empty();
         }
         try {
             MatchOutcome outcome = active.finishedFuture.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
@@ -1069,25 +1075,29 @@ public final class DirectMatchHost {
                 archived = new FinishedMatchRecord(
                     buildPublicSnapshotLocked(active),
                     buildMatchSummaryLocked(active),
+                    outcome,
                     Instant.now()
                 );
             }
         }
-        if (archived != null) {
-            finishedSnapshots.put(active.matchKey, archived);
-            activeMatches.remove(active.matchKey, active);
-            evictOldFinishedSnapshots();
-            maybeDrainGdlPool();
-        }
         if (outcome != null) {
-            active.finishedFuture.complete(outcome);
-            Consumer<MatchOutcome> listener = completionListener;
-            if (listener != null) {
-                try {
-                    listener.accept(outcome);
-                } catch (Exception e) {
-                    LOG.warn("Match completion listener failed for {}: {}", active.matchId, e.getMessage());
+            try {
+                Consumer<MatchOutcome> listener = completionListener;
+                if (listener != null) {
+                    try {
+                        listener.accept(outcome);
+                    } catch (Exception e) {
+                        LOG.warn("Match completion listener failed for {}: {}", active.matchId, e.getMessage());
+                    }
                 }
+                if (archived != null) {
+                    finishedSnapshots.put(active.matchKey, archived);
+                    activeMatches.remove(active.matchKey, active);
+                    evictOldFinishedSnapshots();
+                    maybeDrainGdlPool();
+                }
+            } finally {
+                active.finishedFuture.complete(outcome);
             }
         }
     }

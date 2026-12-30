@@ -1126,6 +1126,14 @@ class TiltyardServerTest {
             PlayerRecord botAAfter = localStore.getPlayer("BotA").orElseThrow();
             assertEquals(0, botAAfter.strikes());
             assertTrue(botAAfter.lastActiveAt() > 0L);
+
+            // Calling awaitMatchCompletion again after archival must still return the outcome.
+            DirectMatchHost.MatchOutcome archivedOutcome = host.awaitMatchCompletion(
+                started.matchKey(), java.time.Duration.ofSeconds(1)
+            ).orElseThrow();
+            assertTrue(archivedOutcome.completed());
+            assertEquals(outcome.matchKey(), archivedOutcome.matchKey());
+            host.shutdownGracefully(java.time.Duration.ofSeconds(1));
         } finally {
             mockBot.stop(0);
         }
@@ -1640,13 +1648,16 @@ class TiltyardServerTest {
     @Test
     void awaitMatchCompletionDoesNotAbortRunningMatchOnWaitTimeout() throws Exception {
         var botExec = java.util.concurrent.Executors.newCachedThreadPool();
+        var playEntered = new java.util.concurrent.CountDownLatch(1);
+        var releasePlay = new java.util.concurrent.CountDownLatch(1);
         var stubBot = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         stubBot.setExecutor(botExec);
         stubBot.createContext("/", exchange -> {
             String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             try {
                 if (body.contains("PLAY")) {
-                    Thread.sleep(800L);
+                    playEntered.countDown();
+                    releasePlay.await(5, java.util.concurrent.TimeUnit.SECONDS);
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -1680,30 +1691,43 @@ class TiltyardServerTest {
             DirectMatchHost host = new DirectMatchHost(
                 cfg, SigningKeyProvider.forTests(null), loopbackClient, new SseBroadcaster()
             );
+            java.util.concurrent.atomic.AtomicBoolean listenerFinished = new java.util.concurrent.atomic.AtomicBoolean(false);
+            host.setCompletionListener(outcome -> {
+                try {
+                    Thread.sleep(50L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                listenerFinished.set(true);
+            });
             DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
                 new DirectMatchHost.StartMatchRequest(
                     "https://games.ggp.org/base/games/mini/v0/",
                     List.of("tiltyard://WaitBot"),
-                    -1, 2, 2, "test"
+                    -1, 5, 5, "test"
                 ),
                 "https://games.ggp.org/base/games/mini/v0/",
                 game,
                 List.of(bot)
             );
 
+            assertTrue(playEntered.await(5, java.util.concurrent.TimeUnit.SECONDS), "Expected bot to receive PLAY");
             DirectMatchHost.MatchOutcome intermediate = host.awaitMatchCompletion(
-                started.matchKey(), java.time.Duration.ofMillis(100)
+                started.matchKey(), java.time.Duration.ofMillis(80)
             ).orElseThrow();
             assertFalse(intermediate.completed(), "Expected match still running after short wait window");
             assertFalse(intermediate.aborted(), "Expected short wait window NOT to abort the match");
 
+            releasePlay.countDown();
             DirectMatchHost.MatchOutcome finalOutcome = host.awaitMatchCompletion(
                 started.matchKey(), java.time.Duration.ofSeconds(10)
             ).orElseThrow();
             assertTrue(finalOutcome.completed(), "Expected match to finish cleanly after waiting again");
             assertFalse(finalOutcome.aborted(), "Expected match not to abort");
+            assertTrue(listenerFinished.get(), "Completion listener must finish before awaitMatchCompletion returns");
             host.shutdownGracefully(java.time.Duration.ofSeconds(1));
         } finally {
+            releasePlay.countDown();
             stubBot.stop(0);
             botExec.shutdownNow();
         }
