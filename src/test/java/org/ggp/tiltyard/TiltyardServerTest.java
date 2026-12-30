@@ -1414,6 +1414,73 @@ class TiltyardServerTest {
         }
     }
 
+    @Test
+    void stalledBotTimesOutAtPlayClockBudgetInsteadOfDefault30s() throws Exception {
+        var botExec = java.util.concurrent.Executors.newCachedThreadPool();
+        var stubBot = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        stubBot.setExecutor(botExec);
+        stubBot.createContext("/", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (body.contains("PLAY")) {
+                try {
+                    Thread.sleep(15_000L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            byte[] resp = (body.contains("START") ? "ready" : "done").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        stubBot.start();
+        try {
+            String botUrl = "http://127.0.0.1:" + stubBot.getAddress().getPort() + "/";
+            String rulesheet = "(role xplayer)\n(init (cell 1 1 b))\n(<= (legal xplayer (mark 1 1)) (true (cell 1 1 b)))\n(<= (next (cell 1 1 x)) (does xplayer (mark 1 1)))\n(<= terminal (true (cell 1 1 x)))\n(<= (goal xplayer 100) (true (cell 1 1 x)))\n";
+            var game = org.ggp.base.util.game.Game.createEphemeralGame(
+                org.ggp.base.util.game.Game.preprocessRulesheet(rulesheet)
+            );
+            SsrfSafeHttpClient loopbackClient = SsrfSafeHttpClient.forLoopbackTests(1024 * 1024);
+            TiltyardConfig cfg = new TiltyardConfig(
+                0, "ggp-apollo-hrd", "https://games.ggp.org/base/", "",
+                "https://database.ggp.org", "ggp-apollo-hrd-avatars", "", false,
+                "", Set.of(), false, 10, Set.of("https://tiltyard.ggp.org"),
+                1000, 1000, 1, "/nonexistent-static",
+                Set.of(), "", "", "", ""
+            );
+            PlayerRecord bot = new PlayerRecord(
+                "SlowBot", botUrl, true, true, false, "GDLv1",
+                "", "", "", "", "", "available", "", "", 0, 0, "", "", "",
+                Set.of(), Set.of(), System.currentTimeMillis()
+            );
+            DirectMatchHost host = new DirectMatchHost(
+                cfg, SigningKeyProvider.forTests(null), loopbackClient, new SseBroadcaster()
+            );
+            long t0 = System.nanoTime();
+            DirectMatchHost.StartMatchResult started = host.startMatchWithGame(
+                new DirectMatchHost.StartMatchRequest(
+                    "https://games.ggp.org/base/games/mini/v0/",
+                    List.of("tiltyard://SlowBot"),
+                    -1, 1, 1, "test"
+                ),
+                "https://games.ggp.org/base/games/mini/v0/",
+                game,
+                List.of(bot)
+            );
+            DirectMatchHost.MatchOutcome outcome = host.awaitMatchCompletion(
+                started.matchKey(), java.time.Duration.ofSeconds(16)
+            ).orElseThrow();
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertTrue(outcome.completed(), "Expected match to complete after PLAY timeout fallback");
+            // playClock=1 clamps to MIN_CLOCK_SECONDS=2, so playTimeout = 2+4 = 6s (overrides 5s default and stays <30s).
+            assertTrue(elapsedMs >= 5_000L && elapsedMs < 11_000L, "Expected ~6s timeout, got " + elapsedMs + "ms");
+            host.shutdownGracefully(java.time.Duration.ofSeconds(1));
+        } finally {
+            stubBot.stop(0);
+            botExec.shutdownNow();
+        }
+    }
+
     private HttpResponse<String> get(String path) throws Exception {
         return client.send(HttpRequest.newBuilder(URI.create(baseUrl + path)).GET().build(), HttpResponse.BodyHandlers.ofString());
     }

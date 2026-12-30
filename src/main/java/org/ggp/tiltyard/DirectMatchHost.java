@@ -583,9 +583,16 @@ public final class DirectMatchHost {
                 active.match.getPlayClock(),
                 active.match.getGdlScrambler()
             );
+            Duration startTimeout = Duration.ofSeconds(Math.max(5, Math.min(30, active.match.getStartClock() + 5)));
             startFutures.add(CompletableFuture.runAsync(() -> {
                 try {
-                    httpClient.post(URI.create(url), "text/plain", req.getBytes(StandardCharsets.UTF_8), Map.of());
+                    httpClient.post(
+                        URI.create(url),
+                        "text/plain",
+                        req.getBytes(StandardCharsets.UTF_8),
+                        Map.of(),
+                        startTimeout
+                    );
                 } catch (Exception e) {
                     LOG.warn("START request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
                 }
@@ -717,11 +724,13 @@ public final class DirectMatchHost {
         String chosenMove = null;
         String error = "";
         try {
+            Duration playTimeout = Duration.ofSeconds(Math.max(4, Math.min(30, active.match.getPlayClock() + 4)));
             SsrfSafeHttpClient.HttpResult resp = httpClient.post(
                 URI.create(botUrl),
                 "text/plain",
                 playReq.getBytes(StandardCharsets.UTF_8),
-                Map.of()
+                Map.of(),
+                playTimeout
             );
             if (resp.statusCode() == 200) {
                 String raw = resp.bodyUtf8().trim();
@@ -756,7 +765,13 @@ public final class DirectMatchHost {
             }
             futures.add(CompletableFuture.runAsync(() -> {
                 try {
-                    httpClient.post(URI.create(url), "text/plain", body.getBytes(StandardCharsets.UTF_8), Map.of());
+                    httpClient.post(
+                        URI.create(url),
+                        "text/plain",
+                        body.getBytes(StandardCharsets.UTF_8),
+                        Map.of(),
+                        Duration.ofSeconds(5)
+                    );
                 } catch (Exception e) {
                     LOG.debug("Terminal bot message failed for {}: {}", active.matchKey, e.getMessage());
                 }
