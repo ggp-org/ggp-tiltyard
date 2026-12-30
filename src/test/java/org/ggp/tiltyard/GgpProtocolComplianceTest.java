@@ -179,9 +179,23 @@ class GgpProtocolComplianceTest {
             assertEquals(outcome.totalSteps(), outcome.legalMoveCounts().get(0), "Zero errors expected for GgpBaseA");
             assertEquals(outcome.totalSteps(), outcome.legalMoveCounts().get(1), "Zero errors expected for GgpBaseB");
 
-            // 3. After STOP, ggp-base GamePlayer must immediately report available again (not stuck busy)
+            // 3. After STOP, ggp-base GamePlayer must return to available again (not stuck busy).
+            //    Retry briefly because GamePlayer closes its HTTP/1.0 socket right after writing STOP "done".
+            long pingDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
             PlayerRecord pingedAfter = scheduler.pingAndPersistPlayer(recA, false).updated();
-            assertEquals("available", pingedAfter.infoStatus(), "GamePlayer must return to available after STOP");
+            while (!"available".equals(pingedAfter.infoStatus()) && System.nanoTime() < pingDeadline) {
+                Thread.sleep(50);
+                pingedAfter = scheduler.pingAndPersistPlayer(pingedAfter, false).updated();
+            }
+            assertEquals(
+                "available",
+                pingedAfter.infoStatus(),
+                "GamePlayer must return to available after STOP (infoError="
+                    + pingedAfter.infoError()
+                    + ", infoFull="
+                    + pingedAfter.infoFull()
+                    + ")"
+            );
         } finally {
             if (host != null) {
                 host.shutdownGracefully(Duration.ofSeconds(1));
