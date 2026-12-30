@@ -7,19 +7,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -394,6 +402,161 @@ class BugReportServiceTest {
             assertEquals(429, limited.statusCode());
         } finally {
             app.stop();
+        }
+    }
+
+    private static int[] readDerLength(byte[] der, int pos) {
+        int b = der[pos] & 0xFF;
+        if (b < 0x80) {
+            return new int[] { b, pos + 1 };
+        }
+        int numBytes = b & 0x7F;
+        int len = 0;
+        for (int i = 0; i < numBytes; i++) {
+            len = (len << 8) | (der[pos + 1 + i] & 0xFF);
+        }
+        return new int[] { len, pos + 1 + numBytes };
+    }
+
+    private static byte[] extractPkcs1FromPkcs8(byte[] pkcs8) {
+        assertEquals(0x30, pkcs8[0] & 0xFF);
+        int pos = readDerLength(pkcs8, 1)[1];
+        // Skip INTEGER version (02 01 00)
+        assertEquals(0x02, pkcs8[pos] & 0xFF);
+        int[] verLen = readDerLength(pkcs8, pos + 1);
+        pos = verLen[1] + verLen[0];
+        // Skip AlgorithmIdentifier SEQUENCE
+        assertEquals(0x30, pkcs8[pos] & 0xFF);
+        int[] algLen = readDerLength(pkcs8, pos + 1);
+        pos = algLen[1] + algLen[0];
+        // Read OCTET STRING containing PKCS#1 RSAPrivateKey
+        assertEquals(0x04, pkcs8[pos] & 0xFF);
+        int[] octLen = readDerLength(pkcs8, pos + 1);
+        byte[] pkcs1 = new byte[octLen[0]];
+        System.arraycopy(pkcs8, octLen[1], pkcs1, 0, octLen[0]);
+        return pkcs1;
+    }
+
+    private static JsonNode verifyAndDecodeJwt(String jwt, PublicKey publicKey, String expectedAppId) throws Exception {
+        String[] parts = jwt.split("\\.");
+        assertEquals(3, parts.length);
+        Signature verifier = Signature.getInstance("SHA256withRSA");
+        verifier.initVerify(publicKey);
+        verifier.update((parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII));
+        assertTrue(verifier.verify(Base64.getUrlDecoder().decode(parts[2])), "JWT RS256 signature must verify");
+        JsonNode header = MAPPER.readTree(Base64.getUrlDecoder().decode(parts[0]));
+        assertEquals("RS256", header.path("alg").asText());
+        JsonNode payload = MAPPER.readTree(Base64.getUrlDecoder().decode(parts[1]));
+        assertEquals(expectedAppId, payload.path("iss").asText());
+        assertTrue(payload.path("exp").asLong() > payload.path("iat").asLong());
+        return payload;
+    }
+
+    @Test
+    void gitHubAppTokenProviderParsesPkcs1AndPkcs8AutoDiscoversCachesAndRefreshes() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        byte[] pkcs8Der = kp.getPrivate().getEncoded();
+        byte[] pkcs1Der = extractPkcs1FromPkcs8(pkcs8Der);
+
+        String dashes = "-----";
+        String pkcs8Pem = dashes + "BEGIN PRIVATE KEY" + dashes + "\n"
+            + Base64.getMimeEncoder(64, new byte[] { '\n' }).encodeToString(pkcs8Der)
+            + "\n" + dashes + "END PRIVATE KEY" + dashes;
+        // Intentionally single-line with escaped literal newlines to test robust PEM normalization
+        String pkcs1PemMangled = dashes + "BEGIN RSA PRIVATE KEY" + dashes + "\\n"
+            + Base64.getEncoder().encodeToString(pkcs1Der)
+            + "\\n" + dashes + "END RSA PRIVATE KEY" + dashes;
+
+        MutableClock clock = new MutableClock();
+        PrivateKey parsedPkcs8 = GitHubAppTokenProvider.parseRsaPrivateKey(pkcs8Pem);
+        PrivateKey parsedPkcs1 = GitHubAppTokenProvider.parseRsaPrivateKey(pkcs1PemMangled);
+        verifyAndDecodeJwt(GitHubAppTokenProvider.createAppJwt("12345", parsedPkcs8, clock.instant()), kp.getPublic(), "12345");
+        verifyAndDecodeJwt(GitHubAppTokenProvider.createAppJwt("12345", parsedPkcs1, clock.instant()), kp.getPublic(), "12345");
+
+        AtomicInteger installLookups = new AtomicInteger(0);
+        AtomicInteger tokenExchanges = new AtomicInteger(0);
+        AtomicReference<String> lastTokenBody = new AtomicReference<>("");
+
+        HttpServer mockGitHub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockGitHub.createContext("/orgs/ggp-org/installation", exchange -> {
+            installLookups.incrementAndGet();
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            try {
+                assertTrue(auth != null && auth.startsWith("Bearer "));
+                verifyAndDecodeJwt(auth.substring("Bearer ".length()), kp.getPublic(), "98765");
+                byte[] resp = "{\"id\":777888}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            } catch (Exception e) {
+                exchange.sendResponseHeaders(500, 0);
+            } finally {
+                exchange.close();
+            }
+        });
+        mockGitHub.createContext("/app/installations/777888/access_tokens", exchange -> {
+            int n = tokenExchanges.incrementAndGet();
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            try {
+                assertTrue(auth != null && auth.startsWith("Bearer "));
+                verifyAndDecodeJwt(auth.substring("Bearer ".length()), kp.getPublic(), "98765");
+                lastTokenBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                String expiresAt = clock.instant().plus(Duration.ofHours(1)).toString();
+                byte[] resp = ("{\"token\":\"ghs_minted_" + n + "\",\"expires_at\":\"" + expiresAt + "\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(201, resp.length);
+                exchange.getResponseBody().write(resp);
+            } catch (Exception e) {
+                exchange.sendResponseHeaders(500, 0);
+            } finally {
+                exchange.close();
+            }
+        });
+        mockGitHub.start();
+
+        try {
+            String mockUrl = "http://127.0.0.1:" + mockGitHub.getAddress().getPort();
+            String secretJson = MAPPER.createObjectNode()
+                .put("appId", "98765")
+                .put("org", "ggp-org")
+                .put("privateKeyPem", pkcs1PemMangled)
+                .toString();
+
+            GitHubAppTokenProvider provider = new GitHubAppTokenProvider(
+                () -> Optional.of(secretJson),
+                mockUrl,
+                clock
+            );
+
+            // isConfigured() must NOT call GitHub API
+            assertTrue(provider.isConfigured());
+            assertEquals(0, installLookups.get());
+            assertEquals(0, tokenExchanges.get());
+
+            // First token call discovers installation 777888 and mints ghs_minted_1
+            assertEquals(Optional.of("ghs_minted_1"), provider.resolveBearerToken());
+            assertEquals(1, installLookups.get());
+            assertEquals(1, tokenExchanges.get());
+            JsonNode reqJson = MAPPER.readTree(lastTokenBody.get());
+            assertEquals("write", reqJson.path("permissions").path("issues").asText());
+            assertEquals(3, reqJson.path("repositories").size());
+
+            // Repeated call within cache window reuses ghs_minted_1 without hitting GitHub
+            clock.advance(Duration.ofMinutes(30));
+            assertEquals(Optional.of("ghs_minted_1"), provider.resolveBearerToken());
+            assertEquals(1, installLookups.get());
+            assertEquals(1, tokenExchanges.get());
+
+            // Advancing past expires_at - 5m refreshes token automatically without rediscovering installation
+            clock.advance(Duration.ofMinutes(26));
+            assertEquals(Optional.of("ghs_minted_2"), provider.resolveBearerToken());
+            assertEquals(1, installLookups.get());
+            assertEquals(2, tokenExchanges.get());
+        } finally {
+            mockGitHub.stop(0);
         }
     }
 }

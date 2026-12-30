@@ -107,7 +107,11 @@ public record TiltyardConfig(
         String defaultSecret = "projects/" + projectId + "/secrets/tiltyard-signing-key/versions/latest";
         String defaultSessionSecret = "projects/" + projectId + "/secrets/tiltyard-session-secret/versions/latest";
         String defaultBugScreenshotsBucket = projectId + "-bug-screenshots";
-        String defaultGithubBugPatSecret = "projects/" + projectId + "/secrets/ggp-github-bug-pat/versions/latest";
+        String defaultGithubBugAppSecret = "projects/" + projectId + "/secrets/ggp-github-bug-app/versions/latest";
+        String githubBugSecret = envOrDefault(
+            "GGP_GITHUB_BUG_APP_SECRET",
+            envOrDefault("GGP_GITHUB_BUG_PAT_SECRET", defaultGithubBugAppSecret)
+        );
         Set<String> defaultOrigins = new LinkedHashSet<>(Arrays.asList(
             "https://tiltyard.ggp.org",
             "https://www.ggp.org",
@@ -163,7 +167,7 @@ public record TiltyardConfig(
             envOrDefault("GGP_FIREBASE_APP_ID", ""),
             envOrDefault("GGP_SESSION_SECRET", defaultSessionSecret),
             envOrDefault("GGP_BUG_SCREENSHOTS_BUCKET", defaultBugScreenshotsBucket),
-            envOrDefault("GGP_GITHUB_BUG_PAT_SECRET", defaultGithubBugPatSecret)
+            githubBugSecret
         );
     }
 

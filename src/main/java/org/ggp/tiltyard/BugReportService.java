@@ -4,8 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.google.cloud.secretmanager.v1.AccessSecretVersionResponse;
-import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -57,8 +55,6 @@ public final class BugReportService {
 
     private static final Pattern SCREENSHOT_ID_PATTERN = Pattern.compile("^[0-9a-f-]{32,40}\\.(png|jpg|webp)$");
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
-    private static final Duration PAT_PRESENT_CACHE_TTL = Duration.ofMinutes(5);
-    private static final Duration PAT_MISSING_CACHE_TTL = Duration.ofSeconds(30);
     private static final int MAX_CONSUMED_NONCES = 10_000;
 
     private static final Map<String, List<FieldSpec>> REPO_FIELDS = Map.of(
@@ -74,6 +70,12 @@ public final class BugReportService {
     );
 
     private record FieldSpec(String id, String heading) {}
+
+    public interface GitHubTokenProvider {
+        boolean isConfigured();
+
+        Optional<String> resolveBearerToken() throws IOException, InterruptedException;
+    }
 
     public interface GitHubIssueClient {
         CreatedIssue createIssue(String token, String repo, String title, String body, List<String> labels)
@@ -124,7 +126,7 @@ public final class BugReportService {
     private final AvatarStorage screenshotStorage;
     private final TiltyardStore store;
     private final Supplier<byte[]> challengeKeySupplier;
-    private final Supplier<Optional<String>> patSupplier;
+    private final GitHubTokenProvider tokenProvider;
     private final GitHubIssueClient gitHubIssueClient;
     private final Clock clock;
     private final Duration minSolveDelay;
@@ -132,21 +134,19 @@ public final class BugReportService {
     private final String publicBaseUrl;
 
     private final ConcurrentHashMap<String, Instant> consumedNonces = new ConcurrentHashMap<>();
-    private volatile String cachedPat = null;
-    private volatile Instant patCacheExpiry = Instant.EPOCH;
 
     public BugReportService(
         AvatarStorage screenshotStorage,
         TiltyardStore store,
         Supplier<byte[]> challengeKeySupplier,
-        String githubPatSecretName,
+        String githubCredentialSecretName,
         String publicBaseUrl
     ) {
         this(
             screenshotStorage,
             store,
             challengeKeySupplier,
-            () -> loadSecretFromSecretManager(githubPatSecretName),
+            new GitHubAppTokenProvider(githubCredentialSecretName),
             new JavaHttpGitHubIssueClient(),
             Clock.systemUTC(),
             Duration.ofSeconds(2),
@@ -166,10 +166,34 @@ public final class BugReportService {
         Duration maxTokenAge,
         String publicBaseUrl
     ) {
+        this(
+            screenshotStorage,
+            store,
+            challengeKeySupplier,
+            new GitHubAppTokenProvider(patSupplier, GitHubAppTokenProvider.DEFAULT_API_BASE_URL, clock),
+            gitHubIssueClient,
+            clock,
+            minSolveDelay,
+            maxTokenAge,
+            publicBaseUrl
+        );
+    }
+
+    public BugReportService(
+        AvatarStorage screenshotStorage,
+        TiltyardStore store,
+        Supplier<byte[]> challengeKeySupplier,
+        GitHubTokenProvider tokenProvider,
+        GitHubIssueClient gitHubIssueClient,
+        Clock clock,
+        Duration minSolveDelay,
+        Duration maxTokenAge,
+        String publicBaseUrl
+    ) {
         this.screenshotStorage = screenshotStorage;
         this.store = store;
         this.challengeKeySupplier = challengeKeySupplier;
-        this.patSupplier = patSupplier;
+        this.tokenProvider = tokenProvider;
         this.gitHubIssueClient = gitHubIssueClient;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.minSolveDelay = minSolveDelay == null ? Duration.ofSeconds(2) : minSolveDelay;
@@ -180,7 +204,7 @@ public final class BugReportService {
     }
 
     public boolean isConfigured() {
-        return resolveGithubPat().isPresent();
+        return tokenProvider.isConfigured();
     }
 
     public String issueChallengeToken() {
@@ -341,8 +365,26 @@ public final class BugReportService {
             return SubmissionOutcome.error(503, "screenshot_storage_unavailable", "Screenshot storage is currently unavailable. Please remove attachments or use the GitHub link.");
         }
 
-        Optional<String> patOpt = resolveGithubPat();
-        if (patOpt.isEmpty()) {
+        if (!tokenProvider.isConfigured()) {
+            return SubmissionOutcome.error(
+                503,
+                "github_not_configured",
+                "Direct bug submission is not configured yet. Please use the prefilled GitHub link instead."
+            );
+        }
+
+        Optional<String> bearerTokenOpt;
+        try {
+            bearerTokenOpt = tokenProvider.resolveBearerToken();
+        } catch (Exception e) {
+            LOG.error("Failed minting GitHub installation token", e);
+            return SubmissionOutcome.error(
+                502,
+                "github_error",
+                "Could not authenticate with GitHub right now. Please try again or use the prefilled GitHub link."
+            );
+        }
+        if (bearerTokenOpt.isEmpty()) {
             return SubmissionOutcome.error(
                 503,
                 "github_not_configured",
@@ -381,7 +423,7 @@ public final class BugReportService {
         CreatedIssue created;
         try {
             created = gitHubIssueClient.createIssue(
-                patOpt.get(),
+                bearerTokenOpt.get(),
                 repo,
                 title,
                 issueBody,
@@ -434,43 +476,6 @@ public final class BugReportService {
             } catch (Exception ignored) {
                 // Best-effort rollback
             }
-        }
-    }
-
-    private Optional<String> resolveGithubPat() {
-        Instant now = clock.instant();
-        if (now.isBefore(patCacheExpiry)) {
-            return Optional.ofNullable(cachedPat).filter(s -> !s.isBlank());
-        }
-        synchronized (this) {
-            if (now.isBefore(patCacheExpiry)) {
-                return Optional.ofNullable(cachedPat).filter(s -> !s.isBlank());
-            }
-            Optional<String> fetched;
-            try {
-                fetched = patSupplier.get();
-            } catch (Exception e) {
-                LOG.warn("Bug report GitHub PAT lookup failed: {}", e.getClass().getSimpleName());
-                fetched = Optional.empty();
-            }
-            String clean = fetched.map(String::trim).filter(s -> !s.isEmpty()).orElse(null);
-            cachedPat = clean;
-            patCacheExpiry = now.plus(clean != null ? PAT_PRESENT_CACHE_TTL : PAT_MISSING_CACHE_TTL);
-            return Optional.ofNullable(clean);
-        }
-    }
-
-    private static Optional<String> loadSecretFromSecretManager(String secretName) {
-        if (secretName == null || secretName.isBlank()) {
-            return Optional.empty();
-        }
-        try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
-            AccessSecretVersionResponse response = client.accessSecretVersion(secretName.trim());
-            String raw = response.getPayload().getData().toStringUtf8().trim();
-            return raw.isEmpty() ? Optional.empty() : Optional.of(raw);
-        } catch (Exception e) {
-            LOG.info("GitHub bug-report PAT secret unavailable ({})", e.getClass().getSimpleName());
-            return Optional.empty();
         }
     }
 
