@@ -1767,4 +1767,13 @@ class TiltyardServerTest {
             HttpResponse.BodyHandlers.ofString()
         );
     }
+
+    @Test
+    void apiResponsesIncludeNoindexHeader() throws Exception {
+        HttpResponse<String> resp = client.send(
+            HttpRequest.newBuilder(URI.create(baseUrl + "/data/players/")).GET().build(),
+            HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals("noindex, nofollow", resp.headers().firstValue("X-Robots-Tag").orElse(""));
+    }
 }

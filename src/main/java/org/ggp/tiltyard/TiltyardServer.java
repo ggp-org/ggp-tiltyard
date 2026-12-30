@@ -1460,11 +1460,13 @@ public final class TiltyardServer {
             applyHeaders(ctx, SecurityHeaders.htmlDefaults(SANDBOX_CSP));
             ctx.header("X-Frame-Options", "SAMEORIGIN");
             ctx.header("Cross-Origin-Resource-Policy", "cross-origin");
+            ctx.header("X-Robots-Tag", "noindex, nofollow");
             ctx.header("Cache-Control", "no-cache");
         } else if ("/ggp-sandbox.js".equals(reqPath)) {
             applyHeaders(ctx, SecurityHeaders.htmlDefaults(SANDBOX_CSP));
             ctx.header("X-Frame-Options", "SAMEORIGIN");
             ctx.header("Cross-Origin-Resource-Policy", "cross-origin");
+            ctx.header("X-Robots-Tag", "noindex, nofollow");
             ctx.header("Cache-Control", "no-cache");
         } else {
             applyHeaders(ctx, SecurityHeaders.htmlDefaults(SPA_CSP));
@@ -1506,6 +1508,8 @@ public final class TiltyardServer {
             else if (name.endsWith(".png")) ctx.contentType("image/png");
             else if (name.endsWith(".ico")) ctx.contentType("image/x-icon");
             else if (name.endsWith(".json")) ctx.contentType("application/json; charset=utf-8");
+            else if (name.endsWith(".txt")) ctx.contentType("text/plain; charset=utf-8");
+            else if (name.endsWith(".xml")) ctx.contentType("application/xml; charset=utf-8");
             else ctx.contentType("application/octet-stream");
             ctx.result(Files.readAllBytes(file));
         } catch (IOException e) {
@@ -1702,6 +1706,7 @@ public final class TiltyardServer {
 
     private void applyApiHeaders(Context ctx, boolean credentialed) {
         applyHeaders(ctx, SecurityHeaders.apiDefaults());
+        ctx.header("X-Robots-Tag", "noindex, nofollow");
         if (credentialed) {
             applyHeaders(ctx, SecurityHeaders.allowlistedCorsHeaders(ctx.header("Origin"), config.allowedOrigins()));
         } else {

@@ -1,2 +1,12 @@
 User-agent: *
 Allow: /
+Disallow: /api/
+Disallow: /data/
+Disallow: /scheduling/
+Disallow: /hosting/
+Disallow: /cron/
+Disallow: /events/
+Disallow: /ggp-sandbox.html
+Disallow: /ggp-sandbox.js
+
+Sitemap: https://tiltyard.ggp.org/sitemap.xml
