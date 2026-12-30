@@ -615,9 +615,11 @@ public final class TiltyardServer {
                 try {
                     SsrfSafeHttpClient.HttpResult ping = httpClient.post(
                         URI.create(rawUrl),
-                        "text/plain",
+                        DirectMatchHost.GGP_CONTENT_TYPE,
                         RequestBuilder.getInfoRequest().getBytes(StandardCharsets.UTF_8),
-                        Map.of()
+                        DirectMatchHost.GGP_HEADERS,
+                        Duration.ofSeconds(4),
+                        64 * 1024
                     );
                     infoFull = ping.bodyUtf8();
                     if (ping.statusCode() != 200) {

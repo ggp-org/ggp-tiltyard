@@ -73,6 +73,8 @@ public final class DirectMatchHost {
     private static final Duration TERMINAL_BOT_TIMEOUT = Duration.ofSeconds(4);
     private static final int BOT_MAX_RESPONSE_BYTES = 64 * 1024;
     private static final int MAX_ERROR_SNIPPET_CHARS = 120;
+    public static final String GGP_CONTENT_TYPE = "text/acl";
+    public static final Map<String, String> GGP_HEADERS = Map.of("Accept", "text/delim");
 
     private record FinishedMatchRecord(
         ObjectNode snapshot,
@@ -441,9 +443,31 @@ public final class DirectMatchHost {
             terminal = active.match.isCompleted() || active.aborted;
         }
         sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
-        publishAsync(active, terminal);
-        if (active.hasComputerPlayers() && !terminal) {
-            executor.submit(() -> requestBotMovesIfNeeded(active));
+        if (terminal && active.hasComputerPlayers()) {
+            executor.submit(() -> {
+                publishNow(active);
+                List<Move> finalMoves;
+                boolean abortedNow;
+                synchronized (active) {
+                    abortedNow = active.aborted;
+                    int lastIdx = active.match.getMoveHistory().size() - 1;
+                    finalMoves = lastIdx >= 0 ? toMoveList(active, active.match.getMoveHistory().get(lastIdx)) : null;
+                }
+                if (abortedNow) {
+                    sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
+                } else {
+                    sendTerminalBotMessage(
+                        active,
+                        RequestBuilder.getStopRequest(active.matchId, finalMoves, active.match.getGdlScrambler())
+                    );
+                }
+                notifyFinishedIfTerminal(active);
+            });
+        } else {
+            publishAsync(active, terminal);
+            if (active.hasComputerPlayers() && !terminal) {
+                executor.submit(() -> requestBotMovesIfNeeded(active));
+            }
         }
         return new MoveResult(200, "accepted", snapshot);
     }
@@ -583,7 +607,46 @@ public final class DirectMatchHost {
 
     private void runStartAndBotLoop(ActiveMatch active) {
         List<Role> roles = active.machine.getRoles();
-        List<CompletableFuture<Void>> startFutures = new ArrayList<>();
+        int previewClock = active.match.getPreviewClock();
+        if (previewClock > 0) {
+            List<CompletableFuture<Void>> previewFutures = new ArrayList<>();
+            Duration previewTimeout = Duration.ofSeconds(previewClock + START_CLOCK_GRACE_SECONDS);
+            String previewReq = RequestBuilder.getPreviewRequest(
+                active.game.getRules(),
+                previewClock,
+                active.match.getGdlScrambler()
+            );
+            for (int i = 0; i < roles.size(); i++) {
+                final int seat = i;
+                String url = active.playerUrls.get(seat);
+                if (url == null || url.isBlank()) {
+                    continue;
+                }
+                CompletableFuture<Void> previewFuture = CompletableFuture.runAsync(() -> {
+                    try {
+                        httpClient.post(
+                            URI.create(url),
+                            GGP_CONTENT_TYPE,
+                            previewReq.getBytes(StandardCharsets.UTF_8),
+                            GGP_HEADERS,
+                            previewTimeout,
+                            BOT_MAX_RESPONSE_BYTES
+                        );
+                    } catch (Exception e) {
+                        LOG.warn("PREVIEW request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+                    }
+                }, executor)
+                    .orTimeout(previewTimeout.toMillis() + 500L, TimeUnit.MILLISECONDS)
+                    .exceptionally(ex -> {
+                        LOG.warn("PREVIEW request timed out for match {} seat {}: {}", active.matchKey, seat, ex.getMessage());
+                        return null;
+                    });
+                previewFutures.add(previewFuture);
+            }
+            CompletableFuture.allOf(previewFutures.toArray(new CompletableFuture[0])).join();
+        }
+
+        List<CompletableFuture<String[]>> startFutures = new ArrayList<>();
         Duration startTimeout = Duration.ofSeconds(active.match.getStartClock() + START_CLOCK_GRACE_SECONDS);
         for (int i = 0; i < roles.size(); i++) {
             final int seat = i;
@@ -599,29 +662,49 @@ public final class DirectMatchHost {
                 active.match.getPlayClock(),
                 active.match.getGdlScrambler()
             );
-            CompletableFuture<Void> startFuture = CompletableFuture.runAsync(() -> {
+            CompletableFuture<String[]> startFuture = CompletableFuture.supplyAsync(() -> {
                 try {
-                    httpClient.post(
+                    SsrfSafeHttpClient.HttpResult resp = httpClient.post(
                         URI.create(url),
-                        "text/plain",
+                        GGP_CONTENT_TYPE,
                         req.getBytes(StandardCharsets.UTF_8),
-                        Map.of(),
+                        GGP_HEADERS,
                         startTimeout,
                         BOT_MAX_RESPONSE_BYTES
                     );
+                    if (resp.statusCode() != 200) {
+                        LOG.warn("START returned HTTP {} for match {} seat {}", resp.statusCode(), active.matchKey, seat);
+                        return new String[] { String.valueOf(seat), "CE HTTP " + resp.statusCode() };
+                    }
+                    return new String[] { String.valueOf(seat), "" };
+                } catch (java.net.http.HttpTimeoutException e) {
+                    LOG.warn("START request timed out for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+                    return new String[] { String.valueOf(seat), "TO" };
                 } catch (Exception e) {
                     LOG.warn("START request failed for match {} seat {}: {}", active.matchKey, seat, e.getMessage());
+                    return new String[] { String.valueOf(seat), "CE" };
                 }
             }, executor)
-                .orTimeout(startTimeout.toMillis() + 500L, TimeUnit.MILLISECONDS)
-                .exceptionally(ex -> {
-                    LOG.warn("START request timed out for match {} seat {}: {}", active.matchKey, seat, ex.getMessage());
-                    return null;
-                });
+                .completeOnTimeout(
+                    new String[] { String.valueOf(seat), "TO" },
+                    startTimeout.toMillis() + 500L,
+                    TimeUnit.MILLISECONDS
+                );
             startFutures.add(startFuture);
         }
-        CompletableFuture.allOf(startFutures.toArray(new CompletableFuture[0])).join();
+        List<String[]> startResults = startFutures.stream().map(CompletableFuture::join).toList();
         synchronized (active) {
+            List<List<String>> errorHistory = active.match.getErrorHistory();
+            if (errorHistory != null && !errorHistory.isEmpty()) {
+                List<String> turnZero = errorHistory.get(0);
+                for (String[] res : startResults) {
+                    int seat = Integer.parseInt(res[0]);
+                    String err = res[1];
+                    if (err != null && !err.isEmpty() && seat >= 0 && seat < turnZero.size()) {
+                        turnZero.set(seat, err);
+                    }
+                }
+            }
             active.started = true;
             active.lastActivityAtMs = System.currentTimeMillis();
         }
@@ -765,9 +848,9 @@ public final class DirectMatchHost {
         try {
             SsrfSafeHttpClient.HttpResult resp = httpClient.post(
                 URI.create(botUrl),
-                "text/plain",
+                GGP_CONTENT_TYPE,
                 playReq.getBytes(StandardCharsets.UTF_8),
-                Map.of(),
+                GGP_HEADERS,
                 playTimeout,
                 BOT_MAX_RESPONSE_BYTES
             );
@@ -836,9 +919,9 @@ public final class DirectMatchHost {
                 try {
                     httpClient.post(
                         URI.create(url),
-                        "text/plain",
+                        GGP_CONTENT_TYPE,
                         body.getBytes(StandardCharsets.UTF_8),
-                        Map.of(),
+                        GGP_HEADERS,
                         TERMINAL_BOT_TIMEOUT,
                         BOT_MAX_RESPONSE_BYTES
                     );

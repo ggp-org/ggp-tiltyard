@@ -182,9 +182,9 @@ public final class TiltyardScheduler {
             pingClient.validateTargetUri(target);
             SsrfSafeHttpClient.HttpResult resp = pingClient.post(
                 target,
-                "text/plain",
+                DirectMatchHost.GGP_CONTENT_TYPE,
                 RequestBuilder.getInfoRequest().getBytes(StandardCharsets.UTF_8),
-                Map.of()
+                DirectMatchHost.GGP_HEADERS
             );
             infoFull = resp.bodyUtf8();
             if (resp.statusCode() != 200) {
