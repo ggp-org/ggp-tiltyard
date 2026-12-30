@@ -388,22 +388,28 @@ export function App() {
     setBoardHtml('');
 
     cachedFetchJson<{ stylesheet?: string; user_interface?: string }>(baseUrl, {
-      freshTtlMs: 300_000,
-      staleTtlMs: 1_800_000
+      freshTtlMs: 60_000,
+      staleTtlMs: 300_000
     })
       .then(async (meta) => {
         if (!meta || cancelled) return;
         const [xsl, uiJs] = await Promise.all([
           meta.stylesheet
             ? cachedFetchText(`${baseUrl}${meta.stylesheet}`, {
-                freshTtlMs: 600_000,
-                staleTtlMs: 1_800_000
+                freshTtlMs: 60_000,
+                staleTtlMs: 300_000,
+                onUpdate: (fresh) => {
+                  if (!cancelled && fresh) setXslText(fresh);
+                }
               }).catch(() => '')
             : Promise.resolve(''),
           meta.user_interface
             ? cachedFetchText(`${baseUrl}${meta.user_interface}`, {
-                freshTtlMs: 600_000,
-                staleTtlMs: 1_800_000
+                freshTtlMs: 60_000,
+                staleTtlMs: 300_000,
+                onUpdate: (fresh) => {
+                  if (!cancelled && fresh) setUiScriptText(fresh);
+                }
               }).catch(() => '')
             : Promise.resolve('')
         ]);
