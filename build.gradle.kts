@@ -103,7 +103,7 @@ dependencies {
     implementation("org.ggp:ggp-cloud-common:2.1.0")
     implementation("com.google.cloud:google-cloud-storage")
     implementation("com.google.firebase:firebase-admin:9.12.0")
-    implementation("io.javalin:javalin:6.7.0")
+    implementation("io.javalin:javalin:7.3.0")
     implementation("ch.qos.logback:logback-classic:1.5.38")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
