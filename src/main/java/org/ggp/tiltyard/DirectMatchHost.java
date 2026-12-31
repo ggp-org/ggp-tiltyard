@@ -4,6 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
+import java.lang.management.MemoryUsage;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +18,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -61,10 +66,14 @@ public final class DirectMatchHost {
     private static final Logger LOG = LoggerFactory.getLogger(DirectMatchHost.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int MAX_FINISHED_SNAPSHOTS = 100;
+    private static final int WORKER_MAX_FINISHED_SNAPSHOTS = 5;
     private static final Duration FINISHED_SNAPSHOT_TTL = Duration.ofHours(1);
+    private static final Duration WORKER_FINISHED_SNAPSHOT_TTL = Duration.ofMinutes(5);
     private static final Duration DEFAULT_IDLE_MATCH_TIMEOUT = Duration.ofMinutes(30);
     private static final long HANDED_OFF_TTL_MS = 30_000L;
     private static final int MATCHES_BETWEEN_POOL_DRAINS = 2;
+    private static final int WORKER_MATCHES_BETWEEN_POOL_DRAINS = 1;
+    private static final double GDL_POOL_DRAIN_OLD_GEN_RATIO = 0.65;
     private static final int MAX_MATCH_STEPS = 400;
     private static final int MIN_CLOCK_SECONDS = 2;
     private static final int MAX_START_CLOCK_SECONDS = 120;
@@ -1324,6 +1333,7 @@ public final class DirectMatchHost {
             movedToHandedOff = true;
             dispatcher.enqueueMatchContinuation(active.matchKey, nextSeq);
             LOG.info("Handed off match {} (matchJsonChars={}, continuationSeq={})", active.matchId, checkpoint.matchJson().length(), nextSeq);
+            maybeDrainGdlPool();
             return ChunkStatus.HANDED_OFF;
         } catch (Exception e) {
             LOG.error("Failed handing off match {} (seq={}); aborting cleanly: {}", active.matchId, nextSeq, e.getMessage(), e);
@@ -2000,12 +2010,14 @@ public final class DirectMatchHost {
     }
 
     private void evictOldFinishedSnapshots() {
-        Instant cutoff = Instant.now().minus(FINISHED_SNAPSHOT_TTL);
+        Duration ttl = config.isWorkerMode() ? WORKER_FINISHED_SNAPSHOT_TTL : FINISHED_SNAPSHOT_TTL;
+        int maxSnapshots = config.isWorkerMode() ? WORKER_MAX_FINISHED_SNAPSHOTS : MAX_FINISHED_SNAPSHOTS;
+        Instant cutoff = Instant.now().minus(ttl);
         finishedSnapshots.entrySet().removeIf(entry -> entry.getValue().finishedAt().isBefore(cutoff));
-        if (finishedSnapshots.size() > MAX_FINISHED_SNAPSHOTS) {
+        if (finishedSnapshots.size() > maxSnapshots) {
             List<Map.Entry<String, FinishedMatchRecord>> entries = new ArrayList<>(finishedSnapshots.entrySet());
             entries.sort((a, b) -> a.getValue().finishedAt().compareTo(b.getValue().finishedAt()));
-            int excess = entries.size() - MAX_FINISHED_SNAPSHOTS;
+            int excess = entries.size() - maxSnapshots;
             for (int i = 0; i < excess; i++) {
                 finishedSnapshots.remove(entries.get(i).getKey());
             }
@@ -2016,7 +2028,10 @@ public final class DirectMatchHost {
         if (!activeMatches.isEmpty() || gamesLoading.get() > 0) {
             return;
         }
-        if (completedSinceDrain.incrementAndGet() < MATCHES_BETWEEN_POOL_DRAINS) {
+        int threshold = config.isWorkerMode() ? WORKER_MATCHES_BETWEEN_POOL_DRAINS : MATCHES_BETWEEN_POOL_DRAINS;
+        double heapRatio = currentOldGenOrHeapRatio();
+        boolean underPressure = heapRatio >= GDL_POOL_DRAIN_OLD_GEN_RATIO;
+        if (completedSinceDrain.incrementAndGet() < threshold && !underPressure) {
             return;
         }
         if (gdlPoolLock.writeLock().tryLock()) {
@@ -2024,12 +2039,39 @@ public final class DirectMatchHost {
                 if (activeMatches.isEmpty() && gamesLoading.get() == 0) {
                     GdlPool.drainPool();
                     completedSinceDrain.set(0);
-                    LOG.info("Drained GdlPool while no matches are active.");
+                    LOG.info("Drained GdlPool while no matches are active (heapUsedPct={}).", Math.round(heapRatio * 100.0));
                 }
             } finally {
                 gdlPoolLock.writeLock().unlock();
             }
         }
+    }
+
+    private static double currentOldGenOrHeapRatio() {
+        double maxOldRatio = -1.0;
+        for (MemoryPoolMXBean bean : ManagementFactory.getMemoryPoolMXBeans()) {
+            if (bean.getType() != MemoryType.HEAP) {
+                continue;
+            }
+            String lower = bean.getName().toLowerCase(Locale.ROOT);
+            if (!lower.contains("old") && !lower.contains("tenured")) {
+                continue;
+            }
+            MemoryUsage usage = bean.getUsage();
+            if (usage != null && usage.getMax() > 0L) {
+                maxOldRatio = Math.max(maxOldRatio, (double) usage.getUsed() / (double) usage.getMax());
+            }
+        }
+        if (maxOldRatio >= 0.0) {
+            return Math.min(1.0, maxOldRatio);
+        }
+        Runtime rt = Runtime.getRuntime();
+        long max = rt.maxMemory();
+        if (max <= 0L) {
+            return 0.0;
+        }
+        long used = rt.totalMemory() - rt.freeMemory();
+        return Math.max(0.0, Math.min(1.0, (double) used / (double) max));
     }
 
     private static String extractGameSlug(String gameUrl) {
