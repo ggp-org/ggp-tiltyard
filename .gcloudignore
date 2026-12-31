@@ -1,11 +1,4 @@
 .git
-.settings
-.classpath
-.project
-war/
-src/ggp/
-src/META-INF/
-src/log4j.properties
 build/
 .gradle/
 ui/node_modules/

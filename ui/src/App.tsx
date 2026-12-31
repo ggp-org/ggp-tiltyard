@@ -1,26 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertBanner,
   AppShell,
-  DataTable,
-  MetricCard,
-  PlayerActivityLegend,
-  PlayerStatusDot,
-  SandboxedBoardFrame,
-  StatusBadge,
   cachedFetchJson,
   cachedFetchText,
   gdlStateToXml,
-  getMatchLifecycleStatus,
-  isRealPlayerName,
   peekCachedJson,
   renderGameState,
-  resolveTiltyardAvatarUrl,
   useBugReportModal,
   useGgpAuth,
-  usePlayerActivityMap,
-  type PlayerActivityStatus,
-  type StatusTone
+  usePlayerActivityMap
 } from '@ggp/ui';
 import {
   CreateTournamentDialog,
@@ -28,258 +17,31 @@ import {
   type CreateTournamentValues,
   type PlayerEditorValues
 } from './AdminDialogs';
-
-type TabKey = 'overview' | 'play' | 'players' | 'tournaments' | 'admin';
-
-interface HealthInfo {
-  status: string;
-  signingKeySource: string;
-  hostId: string;
-  schedulerDrained: boolean;
-  schedulerDrainedExceptTournament?: boolean;
-  activeMatches: number;
-}
-
-interface SchedulerState {
-  isDrained: boolean;
-  isDrainedExceptTournament: boolean;
-}
-
-interface AdminSummary {
-  totalPlayers: number;
-  activePlayers: number;
-  tourneyRegisteredPlayers: number;
-  erroredPlayers: number;
-  totalTournaments: number;
-  activeTournaments: number;
-  scheduledTournaments: number;
-  finishedTournaments: number;
-  activeMatches: number;
-  scheduler: SchedulerState;
-  signingKeySource: string;
-  hostId: string;
-  adminEmail: string;
-}
-
-interface PlayerInfo {
-  name: string;
-  isEnabled: boolean;
-  isPingable: boolean;
-  isRegisteredForTourney: boolean;
-  gdlVersion: string;
-  visibleEmail: string;
-  visibleWebsite: string;
-  exponentURL?: string;
-  exponentVizURL?: string;
-  infoStatus: string;
-  lastActiveAt?: number;
-  activityState?: string;
-  imageURL: string;
-  thumbURL: string;
-  isOwner: boolean;
-  canManage?: boolean;
-  theURL?: string;
-  countryCode?: string;
-  infoError?: string;
-  infoFull?: string;
-  strikes?: number;
-  pingStrikes?: number;
-}
-
-const EMPTY_PLAYER_FORM: PlayerEditorValues = {
-  name: '',
-  theURL: '',
-  gdlVersion: 'GDLv1',
-  isEnabled: true,
-  isPingable: true,
-  isRegisteredForTourney: false,
-  visibleWebsite: '',
-  visibleEmail: '',
-  countryCode: '',
-  exponentURL: '',
-  exponentVizURL: ''
-};
-
-function playerToEditorValues(p: PlayerInfo): PlayerEditorValues {
-  return {
-    name: p.name,
-    theURL: p.theURL ?? '',
-    gdlVersion: p.gdlVersion || 'GDLv1',
-    isEnabled: p.isEnabled,
-    isPingable: p.isPingable,
-    isRegisteredForTourney: p.isRegisteredForTourney,
-    visibleWebsite: p.visibleWebsite ?? '',
-    visibleEmail: p.visibleEmail ?? '',
-    countryCode: p.countryCode ?? '',
-    exponentURL: p.exponentURL ?? '',
-    exponentVizURL: p.exponentVizURL ?? ''
-  };
-}
-
-interface OverallStats {
-  eloRank?: Record<string, number>;
-  agonScaledSkill?: Record<string, number>;
-  lastPlayed?: Record<string, number>;
-}
-
-interface EnrichedPlayer extends PlayerInfo {
-  elo: number | null;
-  agon: number | null;
-  statusLabel: string;
-  activityStatus: PlayerActivityStatus;
-  resolvedLastActiveAt: number | null;
-}
-
-const OVERALL_STATS_URL =
-  'https://database.ggp.org/statistics/90bd08a7df7b8113a45f1e537c1853c3974006b2/overall';
-
-const KNOWN_ACTIVE_STATUSES = new Set(['available', 'busy', 'waiting', 'error', 'active']);
-
-function playerStatusLabel(p: PlayerInfo): string {
-  if (!p.isEnabled) return 'inactive';
-  const normalized = (p.infoStatus || '').trim().toLowerCase();
-  if (KNOWN_ACTIVE_STATUSES.has(normalized)) return normalized;
-  return 'active';
-}
-
-function toneForPlayerStatus(p: PlayerInfo): StatusTone {
-  if (!p.isEnabled) return 'info';
-  const label = playerStatusLabel(p);
-  if (label === 'error') return 'danger';
-  if (label === 'busy' || label === 'waiting') return 'info';
-  return 'success';
-}
-
-interface TournamentInfo {
-  id: string;
-  name: string;
-  hasBegun: boolean;
-  hasFinished: boolean;
-  players: string[];
-  adminActions: string[];
-  displayData?: {
-    standings?: string;
-    standingsHistory?: string[];
-  };
-}
-
-interface GameMeta {
-  gameName?: string;
-  numRoles?: number;
-  version?: number;
-  stylesheet?: string;
-  user_interface?: string;
-  roleNames?: string[];
-}
-
-function formatElo(val: number): string {
-  const rounded = Math.round(val);
-  return String(Object.is(rounded, -0) ? 0 : rounded);
-}
-
-interface MatchSummary {
-  matchKey: string;
-  matchId: string;
-  gameName: string;
-  gameMetaURL: string;
-  step: number;
-  isCompleted: boolean;
-  isAborted: boolean;
-  playerNames: string[];
-  createdAt: string;
-  lastMoveAt?: number;
-  spectatorMatchKey?: string;
-}
-
-interface MatchSnapshot {
-  matchKey: string;
-  matchId: string;
-  gameMetaURL: string;
-  gameName: string;
-  step: number;
-  isCompleted: boolean;
-  isAborted: boolean;
-  gameRoleNames: string[];
-  playerNamesFromHost: string[];
-  isPlayerHuman: boolean[];
-  waitingForSeat: boolean[];
-  currentState: string;
-  goalValues?: number[];
-  legalMoves: Record<string, string[]>;
-  spectatorMatchKey?: string;
-  spectatorPublished?: boolean;
-  lastPublishedError?: string;
-}
-
-const TABS: { key: TabKey; label: string }[] = [
-  { key: 'overview', label: 'Overview' },
-  { key: 'play', label: 'Play' },
-  { key: 'players', label: 'Players' },
-  { key: 'tournaments', label: 'Tournaments' },
-  { key: 'admin', label: 'Admin' }
-];
-
-function formatSeatSummary(choices: string[]): string {
-  return choices
-    .map((c) => {
-      if (c === 'human' || !c) return 'Human';
-      if (c === 'random') return 'Random';
-      if (c.startsWith('tiltyard://')) return c.slice('tiltyard://'.length);
-      return c;
-    })
-    .join(' vs ');
-}
-
-function matchSummaryUrl(spectatorMatchKey?: string): string {
-  const key = (spectatorMatchKey || '').trim();
-  if (!key) return '';
-  return `https://www.ggp.org/view/tiltyard/matches/${encodeURIComponent(key)}/`;
-}
-
-function toneForStatus(status: string): StatusTone {
-  const s = (status || '').toLowerCase();
-  if (s === 'available' || s === 'ok' || s === 'completed') return 'success';
-  if (s === 'error' || s === 'aborted') return 'danger';
-  if (s === 'abandoned') return 'neutral';
-  return 'info';
-}
-
-function readSeatTokenFromHash(): string {
-  const hash = window.location.hash.replace(/^#/, '');
-  const match = hash.match(/seatToken=([^&]+)/);
-  return match ? decodeURIComponent(match[1]) : '';
-}
-
-function parseHashParams(): {
-  tab: TabKey | null;
-  game: string;
-  autostart: boolean;
-  mine: boolean;
-  seatToken: string;
-} {
-  const raw = window.location.hash.replace(/^#/, '');
-  const parts = raw.split('&').filter(Boolean);
-  const first = parts[0] ?? '';
-  const tab: TabKey | null =
-    first === 'play' || first === 'players' || first === 'tournaments' || first === 'admin' || first === 'overview'
-      ? first
-      : null;
-  let game = '';
-  let autostart = false;
-  let mine = false;
-  let seatToken = '';
-  for (let i = tab ? 1 : 0; i < parts.length; i++) {
-    const part = parts[i] ?? '';
-    const eqIdx = part.indexOf('=');
-    const key = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
-    const val = eqIdx >= 0 ? decodeURIComponent(part.slice(eqIdx + 1)) : '';
-    if (key === 'game') game = val.trim();
-    else if (key === 'autostart') autostart = val === '1' || val.toLowerCase() === 'true' || eqIdx < 0;
-    else if (key === 'mine') mine = val === '1' || val.toLowerCase() === 'true' || eqIdx < 0;
-    else if (key === 'seatToken') seatToken = val;
-  }
-  return { tab, game, autostart, mine, seatToken };
-}
+import { OVERALL_STATS_URL } from './config';
+import {
+  EMPTY_PLAYER_FORM,
+  TABS,
+  parseHashParams,
+  playerStatusLabel,
+  playerToEditorValues,
+  readSeatTokenFromHash,
+  type AdminSummary,
+  type EnrichedPlayer,
+  type GameMeta,
+  type HealthInfo,
+  type MatchSnapshot,
+  type MatchSummary,
+  type OverallStats,
+  type PlayerInfo,
+  type SchedulerState,
+  type TabKey,
+  type TournamentInfo
+} from './types';
+import { OverviewTab } from './components/OverviewTab';
+import { PlayTab } from './components/PlayTab';
+import { PlayersTab } from './components/PlayersTab';
+import { TournamentsTab } from './components/TournamentsTab';
+import { AdminTab } from './components/AdminTab';
 
 function TiltyardNotFoundBugButton() {
   const { openBugReportModal } = useBugReportModal();
@@ -359,18 +121,24 @@ export function App() {
   const [adminErr, setAdminErr] = useState('');
   const [adminBusy, setAdminBusy] = useState(false);
 
+  const navigateTab = useCallback((tab: TabKey, hashSuffix = '') => {
+    setActiveTab(tab);
+    window.location.hash = `${tab}${hashSuffix}`;
+  }, []);
+
+  const { user: authUser, getIdToken: authGetIdToken } = auth;
   const authedFetch = useCallback(
     async (url: string, init: RequestInit = {}) => {
       const headers = new Headers(init.headers);
-      if (auth.user) {
-        const token = await auth.getIdToken();
+      if (authUser) {
+        const token = await authGetIdToken();
         if (token) {
           headers.set('Authorization', `Bearer ${token}`);
         }
       }
       return fetch(url, { ...init, credentials: 'include', headers });
     },
-    [auth.user, auth.getIdToken]
+    [authUser, authGetIdToken]
   );
 
   useEffect(() => {
@@ -972,13 +740,17 @@ export function App() {
   };
 
   const subNav = (
-    <nav className="ty-subnav" aria-label="Tiltyard sections">
+    <nav className="ty-subnav" role="tablist" aria-label="Tiltyard sections">
       {TABS.map((t) => (
         <a
           key={t.key}
+          id={`tab-${t.key}`}
           href={`#${t.key}`}
+          role="tab"
           className="ty-subnav-link"
-          aria-current={activeTab === t.key ? 'page' : undefined}
+          aria-selected={activeTab === t.key}
+          aria-controls={`panel-${t.key}`}
+          onClick={() => setActiveTab(t.key)}
         >
           {t.label}
         </a>
@@ -1050,7 +822,6 @@ export function App() {
     if (pendingAutostart && autoStartedKeyRef.current !== matchedKey) {
       autoStartedKeyRef.current = matchedKey;
       setPendingAutostart(false);
-      // Strip autostart from hash immediately so reloading never spawns duplicate matches
       window.history.replaceState(null, '', `#play&game=${encodeURIComponent(matchedKey)}`);
       void startMatchFor(matchedKey, defaultSeats);
     } else if (pendingAutostart) {
@@ -1181,1312 +952,145 @@ export function App() {
           </div>
         </section>
       )}
-      {error && <AlertBanner tone="danger"><strong>API Error:</strong> {error}</AlertBanner>}
-
-      {!isUnknownPath && activeTab === 'overview' && (
-        <>
-          <div className="ty-page-head">
-            <h1 className="ty-page-title">Tiltyard Arena</h1>
-            <p className="ty-page-subtitle">
-              Continuous GGP match server, tournaments, and hosted human-vs-AI play.
-            </p>
-          </div>
-          <div className="ty-metrics">
-            <MetricCard
-              label="Service Status"
-              value={health ? (health.status === 'ok' ? 'Healthy' : 'Degraded') : '—'}
-              detail={health?.status === 'ok' ? 'Signed match hosting ready' : 'Checking status…'}
-            />
-            <MetricCard
-              label="Scheduler"
-              value={
-                !health
-                  ? '—'
-                  : !health.schedulerDrained
-                    ? 'Running'
-                    : health.schedulerDrainedExceptTournament
-                      ? 'Tournaments Only'
-                      : 'Paused'
-              }
-              detail={
-                !health
-                  ? 'Checking scheduler…'
-                  : !health.schedulerDrained
-                    ? 'Accepting scheduled & tournament matches'
-                    : health.schedulerDrainedExceptTournament
-                      ? 'Only tournament matches scheduled'
-                      : 'Paused by admin'
-              }
-            />
-            <MetricCard
-              label="Registered Players"
-              value={dashboardLoaded ? players.length : '—'}
-              detail={dashboardLoaded ? `${activePlayers} active` : 'Loading players…'}
-            />
-            <MetricCard
-              label="Tournaments"
-              value={dashboardLoaded ? tournaments.length : '—'}
-              detail={
-                dashboardLoaded
-                  ? `${activeTournaments} active · ${finishedTournaments} completed`
-                  : 'Loading tournaments…'
-              }
-            />
-          </div>
-
-          <section className="ty-card">
-            <h2>Tiltyard Host Identity</h2>
-            <p className="ty-page-subtitle" style={{ marginTop: '-0.35rem', marginBottom: '0.5rem' }}>
-              SHA-1 public-key fingerprint used by players and spectators to verify cryptographically signed match transcripts.
-            </p>
-            <p className="ty-mono">{health?.hostId || '90bd08a7df7b8113a45f1e537c1853c3974006b2'}</p>
-            <div className="ty-row-actions">
-              <button className="ty-btn ty-btn-primary" onClick={() => { setActiveTab('play'); window.location.hash = 'play'; }}>
-                Start Guest Match
-              </button>
-              <button className="ty-btn" onClick={() => { setActiveTab('players'); window.location.hash = 'players'; }}>
-                Browse Players
-              </button>
-              <button className="ty-btn" onClick={() => { setActiveTab('tournaments'); window.location.hash = 'tournaments'; }}>
-                View Tournaments
-              </button>
-              <a className="ty-btn" href="https://www.ggp.org/developers/players.html">
-                Bot Developer Guide →
-              </a>
-            </div>
-          </section>
-
-          <section className="ty-card">
-            <DataTable<MatchSummary>
-              caption={`Active & Recent Hosted Matches (${matches.length})`}
-              rows={matches}
-              rowKey={(m) => m.matchKey}
-              loading={!dashboardLoaded}
-              emptyMessage="No active hosted matches right now. Start one from the Play tab!"
-              columns={[
-                { key: 'game', header: 'Game', isRowHeader: true, render: (m) => m.gameName },
-                {
-                  key: 'players',
-                  header: 'Players',
-                  render: (m) => (
-                    <span>
-                      {m.playerNames.map((name, idx) => {
-                        const entry = isRealPlayerName(name) ? playerActivity.getEntry(name) : null;
-                        return (
-                          <span key={`${name}-${idx}`}>
-                            {idx > 0 ? ' vs ' : null}
-                            {entry ? (
-                              <PlayerStatusDot status={entry.status} lastActiveAt={entry.lastActiveAt} size="sm" />
-                            ) : null}
-                            {name}
-                          </span>
-                        );
-                      })}
-                    </span>
-                  )
-                },
-                { key: 'step', header: 'Step', render: (m) => String(m.step) },
-                {
-                  key: 'status',
-                  header: 'Status',
-                  render: (m) => {
-                    const lifecycle = getMatchLifecycleStatus(m);
-                    const label = lifecycle === 'in_progress' ? 'active' : lifecycle;
-                    return <StatusBadge tone={toneForStatus(label)} label={label} />;
-                  }
-                },
-                {
-                  key: 'summary',
-                  header: 'Summary',
-                  align: 'end',
-                  render: (m) => {
-                    const href = matchSummaryUrl(m.spectatorMatchKey);
-                    return href ? <a href={href}>View match →</a> : '—';
-                  }
-                }
-              ]}
-            />
-          </section>
-        </>
+      {error && (
+        <div role="alert" aria-live="polite">
+          <AlertBanner tone="danger"><strong>API Error:</strong> {error}</AlertBanner>
+        </div>
       )}
 
-      {!isUnknownPath && activeTab === 'play' && (() => {
-        const startMatchForm = (
-          <>
-            <div className="ty-form-grid">
-              <div className="ty-field">
-                <label htmlFor="game-select">Game</label>
-                <select
-                  id="game-select"
-                  value={selectedGameKey}
-                  onChange={(e) => setSelectedGameKey(e.target.value)}
-                >
-                  {sortedGameKeys.length === 0 && <option value="ticTacToe">Tic-Tac-Toe (2p)</option>}
-                  {groupedGameKeys.interactive.length > 0 && (
-                    <optgroup label="Interactive Board UI (click to play)">
-                      {groupedGameKeys.interactive.map((k) => (
-                        <option key={k} value={k}>
-                          {games[k]?.gameName || k} ({games[k]?.numRoles ?? '?'}p)
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {groupedGameKeys.visual.length > 0 && (
-                    <optgroup label="Board Visual (move picker)">
-                      {groupedGameKeys.visual.map((k) => (
-                        <option key={k} value={k}>
-                          {games[k]?.gameName || k} ({games[k]?.numRoles ?? '?'}p)
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {groupedGameKeys.textOnly.length > 0 && (
-                    <optgroup label="Text Mode (move picker)">
-                      {groupedGameKeys.textOnly.map((k) => (
-                        <option key={k} value={k}>
-                          {games[k]?.gameName || k} ({games[k]?.numRoles ?? '?'}p)
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </select>
-              </div>
-              <div className="ty-field">
-                <label htmlFor="start-clock">Start Clock (s)</label>
-                <input
-                  id="start-clock"
-                  type="number"
-                  min={2}
-                  max={120}
-                  value={startClock}
-                  onChange={(e) => setStartClock(Number(e.target.value) || 15)}
-                />
-              </div>
-              <div className="ty-field">
-                <label htmlFor="play-clock">Play Clock (s)</label>
-                <input
-                  id="play-clock"
-                  type="number"
-                  min={2}
-                  max={60}
-                  value={playClock}
-                  onChange={(e) => setPlayClock(Number(e.target.value) || 15)}
-                />
-              </div>
-            </div>
+      {!isUnknownPath && activeTab === 'overview' && (
+        <OverviewTab
+          health={health}
+          dashboardLoaded={dashboardLoaded}
+          playerCount={players.length}
+          activePlayers={activePlayers}
+          tournamentCount={tournaments.length}
+          activeTournaments={activeTournaments}
+          finishedTournaments={finishedTournaments}
+          matches={matches}
+          playerActivity={playerActivity}
+          onNavigateTab={(tab) => navigateTab(tab)}
+        />
+      )}
 
-            <div className="ty-form-grid">
-              {seatChoices.map((choice, idx) => {
-                const roleName = games[selectedGameKey]?.roleNames?.[idx];
-                return (
-                  <div className="ty-field" key={idx}>
-                    <label htmlFor={`seat-${idx}`}>
-                      Seat {idx + 1}{roleName ? ` (${roleName})` : ''}
-                    </label>
-                    <select
-                      id={`seat-${idx}`}
-                      value={choice}
-                      onChange={(e) => {
-                        const next = [...seatChoices];
-                        next[idx] = e.target.value;
-                        setSeatChoices(next);
-                      }}
-                    >
-                      <option value="human">Human (Guest)</option>
-                      <option value="random">Random Player</option>
-                      {players
-                        .filter((p) => p.isEnabled)
-                        .map((p) => (
-                          <option key={p.name} value={`tiltyard://${p.name}`}>
-                            Bot: {p.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                );
-              })}
-            </div>
-
-            <button className="ty-btn ty-btn-primary" disabled={startingMatch} onClick={() => void handleStartMatch()}>
-              {startingMatch ? 'Starting...' : 'Start Match'}
-            </button>
-          </>
-        );
-
-        return (
-          <>
-            <div className="ty-page-head">
-              <h1 className="ty-page-title">Play a Match</h1>
-              <p className="ty-page-subtitle">
-                No account required — challenge built-in bots or registered players right in your browser.
-              </p>
-            </div>
-            {playError && (
-              <AlertBanner tone="danger">
-                <strong>Match Error:</strong> {playError}
-              </AlertBanner>
-            )}
-            {startingMatch && (
-              <AlertBanner tone="info">
-                Starting {games[selectedGameKey]?.gameName || selectedGameKey}…
-              </AlertBanner>
-            )}
-
-            {activeMatch ? (
-              <details
-                className="ty-card ty-setup-details"
-                open={setupExpanded}
-                onToggle={(e) => setSetupExpanded(e.currentTarget.open)}
-              >
-                <summary className="ty-setup-summary">
-                  <span className="ty-setup-title">New Match</span>
-                  <span className="ty-setup-meta">
-                    {games[selectedGameKey]?.gameName || selectedGameKey} · {formatSeatSummary(seatChoices)} · {startClock}s/{playClock}s
-                  </span>
-                  <span className="ty-setup-cue" aria-hidden="true">
-                    {setupExpanded ? 'Hide setup' : 'Change game'}
-                  </span>
-                </summary>
-                <div className="ty-setup-body">{startMatchForm}</div>
-              </details>
-            ) : (
-              <section className="ty-card">
-                <h2>Start a Match (No Sign-In Required)</h2>
-                <p>
-                  Play immediately against built-in bots or registered players — no account required.
-                </p>
-                {startMatchForm}
-              </section>
-            )}
-
-            {activeMatch && (() => {
-              const waitingSeatIdx = activeMatch.gameRoleNames.findIndex(
-                (_, idx) => activeMatch.isPlayerHuman[idx] && (activeMatch.legalMoves[String(idx)]?.length ?? 0) > 0
-              );
-              const waitingLegals = waitingSeatIdx >= 0 ? activeMatch.legalMoves[String(waitingSeatIdx)] || [] : [];
-              const hasInteractiveUi = Boolean(boardHtml && uiScriptText);
-              const summaryHref = matchSummaryUrl(activeMatch.spectatorMatchKey);
-              const showSummaryLink = Boolean(
-                summaryHref &&
-                  (activeMatch.spectatorPublished || publishTimedOut || Boolean(activeMatch.lastPublishedError))
-              );
-              const rawFallbackBlock = (
-                <>
-                  {activeMatch.gameRoleNames.map((role, idx) => {
-                    const moves = activeMatch.legalMoves[String(idx)] || [];
-                    if (!activeMatch.isPlayerHuman[idx] || moves.length === 0) return null;
-                    return (
-                      <div key={role} style={{ marginTop: '0.75rem' }}>
-                        <strong>Your turn as {role}:</strong>
-                        <div className="ty-moves-grid">
-                          {moves.map((move) => (
-                            <button
-                              key={move}
-                              className="ty-btn"
-                              onClick={() => void handleSelectMove(idx, move)}
-                            >
-                              {move}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  <h3 style={{ marginTop: '1rem' }}>Current State</h3>
-                  <pre className="ty-pre">{activeMatch.currentState}</pre>
-                </>
-              );
-
-              return (
-                <section className="ty-card">
-                  <div className="ty-row-actions" style={{ justifyContent: 'space-between' }}>
-                    <h2 style={{ margin: 0 }}>
-                      {activeMatch.gameName} — Step {activeMatch.step}
-                    </h2>
-                    <div className="ty-row-actions">
-                      <StatusBadge
-                        tone={toneForStatus(
-                          activeMatch.isAborted ? 'aborted' : activeMatch.isCompleted ? 'completed' : 'active'
-                        )}
-                        label={activeMatch.isAborted ? 'Aborted' : activeMatch.isCompleted ? 'Completed' : 'In Progress'}
-                      />
-                      {!activeMatchIsFinished && (
-                        <button
-                          type="button"
-                          className="ty-btn ty-btn-danger ty-btn-sm"
-                          onClick={() => void handleAbortMatch()}
-                        >
-                          Abort
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <p className="ty-mono" style={{ margin: '0.35rem 0 0.5rem', color: 'var(--ggp-text-muted)' }}>
-                    Match ID: {activeMatch.matchId}
-                  </p>
-
-                  {activeMatchIsFinished && (
-                    <div className="ty-postmatch-banner" role="region" aria-label="Post-match summary">
-                      <div className="ty-postmatch-info">
-                        <strong>{activeMatch.isAborted ? 'Match Aborted' : 'Match Complete'}</strong>
-                        {activeMatch.goalValues && (
-                          <span className="ty-postmatch-scores">
-                            {activeMatch.gameRoleNames
-                              .map((role, idx) => {
-                                const player = activeMatch.playerNamesFromHost[idx];
-                                const label = player ? `${role} (${player})` : role;
-                                return `${label}: ${activeMatch.goalValues?.[idx] ?? 0}`;
-                              })
-                              .join(' · ')}
-                          </span>
-                        )}
-                      </div>
-                      <div className="ty-row-actions">
-                        {showSummaryLink ? (
-                          <a className="ty-btn ty-btn-primary" href={summaryHref}>
-                            View Post-Match Summary →
-                          </a>
-                        ) : waitingForSpectatorPublish ? (
-                          <span className="ty-postmatch-saving" role="status">
-                            Saving match summary…
-                          </span>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="ty-btn"
-                          disabled={startingMatch}
-                          onClick={() => void handleStartMatch()}
-                        >
-                          {startingMatch ? 'Starting…' : 'Play Again'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {waitingSeatIdx >= 0 && hasInteractiveUi && (
-                    <p style={{ margin: '0.5rem 0', color: 'var(--ggp-text-muted)' }}>
-                      Your turn as <strong>{activeMatch.gameRoleNames[waitingSeatIdx]}</strong> — click a highlighted square on the board.
-                    </p>
-                  )}
-
-                  {boardHtml ? (
-                    <>
-                      <SandboxedBoardFrame
-                        html={boardHtml}
-                        legacyScript={uiScriptText || undefined}
-                        legalMoves={waitingLegals}
-                        title={`${activeMatch.gameName} board`}
-                        onSelectMove={(move) => setSelectedMove(move)}
-                        onSubmitMove={(move) => {
-                          setSelectedMove('');
-                          if (waitingSeatIdx >= 0) {
-                            void handleSelectMove(waitingSeatIdx, move);
-                          }
-                        }}
-                      />
-
-                      {hasInteractiveUi && selectedMove && waitingSeatIdx >= 0 && (
-                        <div className="ty-row-actions" style={{ marginTop: '0.75rem' }}>
-                          <span className="ty-mono">Selected move: <strong>{selectedMove}</strong></span>
-                          <button
-                            className="ty-btn ty-btn-primary"
-                            onClick={() => {
-                              const m = selectedMove;
-                              setSelectedMove('');
-                              void handleSelectMove(waitingSeatIdx, m);
-                            }}
-                          >
-                            Submit Move
-                          </button>
-                          <button className="ty-btn" onClick={() => setSelectedMove('')}>
-                            Clear
-                          </button>
-                        </div>
-                      )}
-
-                      {hasInteractiveUi ? (
-                        <details style={{ marginTop: '1rem' }}>
-                          <summary style={{ cursor: 'pointer', color: 'var(--ggp-text-muted)' }}>
-                            Raw moves &amp; GDL state
-                          </summary>
-                          {rawFallbackBlock}
-                        </details>
-                      ) : (
-                        rawFallbackBlock
-                      )}
-                    </>
-                  ) : (
-                    rawFallbackBlock
-                  )}
-                </section>
-              );
-            })()}
-          </>
-        );
-      })()}
+      {!isUnknownPath && activeTab === 'play' && (
+        <PlayTab
+          games={games}
+          sortedGameKeys={sortedGameKeys}
+          groupedGameKeys={groupedGameKeys}
+          selectedGameKey={selectedGameKey}
+          onSelectGameKey={setSelectedGameKey}
+          startClock={startClock}
+          onChangeStartClock={setStartClock}
+          playClock={playClock}
+          onChangePlayClock={setPlayClock}
+          seatChoices={seatChoices}
+          onChangeSeatChoices={setSeatChoices}
+          players={players}
+          startingMatch={startingMatch}
+          onStartMatch={() => void handleStartMatch()}
+          playError={playError}
+          activeMatch={activeMatch}
+          activeMatchIsFinished={activeMatchIsFinished}
+          waitingForSpectatorPublish={waitingForSpectatorPublish}
+          publishTimedOut={publishTimedOut}
+          setupExpanded={setupExpanded}
+          onToggleSetupExpanded={setSetupExpanded}
+          boardHtml={boardHtml}
+          uiScriptText={uiScriptText}
+          selectedMove={selectedMove}
+          onSetSelectedMove={setSelectedMove}
+          onSelectMove={(idx, move) => void handleSelectMove(idx, move)}
+          onAbortMatch={() => void handleAbortMatch()}
+        />
+      )}
 
       {!isUnknownPath && activeTab === 'players' && (
-        <>
-          <div className="ty-page-head">
-            <h1 className="ty-page-title">Registered Players</h1>
-            <p className="ty-page-subtitle">
-              Active players are currently reachable for scheduled matches; inactive players are paused or offline. Sign in to register or reactivate your bot.
-            </p>
-          </div>
-
-          {selectedPlayer && (
-            <section className="ty-card ty-detail-drawer" aria-label={`Details for ${selectedPlayer.name}`}>
-              <div className="ty-row-actions" style={{ justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0, display: 'inline-flex', alignItems: 'center' }}>
-                  <PlayerStatusDot
-                    status={selectedPlayer.activityStatus}
-                    lastActiveAt={selectedPlayer.resolvedLastActiveAt}
-                  />
-                  <img
-                    className="ty-avatar"
-                    src={resolveTiltyardAvatarUrl(selectedPlayer.imageURL, selectedPlayer.name) ?? selectedPlayer.imageURL}
-                    alt=""
-                    onError={(e) => {
-                      const fallback = `/api/players/${encodeURIComponent(selectedPlayer.name)}/avatar.svg`;
-                      if (e.currentTarget.getAttribute('src') !== fallback) {
-                        e.currentTarget.src = fallback;
-                      }
-                    }}
-                  />
-                  {selectedPlayer.name}
-                </h2>
-                <button className="ty-btn ty-btn-sm" onClick={() => setSelectedPlayerName(null)}>
-                  Close
-                </button>
-              </div>
-              <div className="ty-owner-grid">
-                <div>
-                  Status:{' '}
-                  <StatusBadge tone={toneForPlayerStatus(selectedPlayer)} label={selectedPlayer.statusLabel} />
-                </div>
-                <div>Elo Rating: <strong>{selectedPlayer.elo != null ? formatElo(selectedPlayer.elo) : '—'}</strong></div>
-                <div>Agon Skill: <strong>{selectedPlayer.agon != null ? selectedPlayer.agon.toFixed(3) : '—'}</strong></div>
-                <div>GDL Version: <strong>{selectedPlayer.gdlVersion || '—'}</strong></div>
-                <div>Tournament: <strong>{selectedPlayer.isRegisteredForTourney ? 'Registered' : '—'}</strong></div>
-              </div>
-              <p style={{ marginTop: '0.65rem' }}>
-                <a
-                  href={`https://www.ggp.org/view/tiltyard/players/${encodeURIComponent(selectedPlayer.name)}/`}
-                >
-                  View historical stats &amp; match record →
-                </a>
-              </p>
-              {selectedPlayer.visibleWebsite && (
-                <p>
-                  Website:{' '}
-                  <a href={selectedPlayer.visibleWebsite} target="_blank" rel="noopener noreferrer">
-                    {selectedPlayer.visibleWebsite}
-                  </a>
-                </p>
-              )}
-              {(selectedPlayer.canManage ?? selectedPlayer.isOwner) && selectedPlayer.visibleEmail && (
-                <p>Contact: {selectedPlayer.visibleEmail}</p>
-              )}
-
-              {(selectedPlayer.canManage ?? selectedPlayer.isOwner) && (
-                <div className="ty-admin-section">
-                  <h4 style={{ margin: '0 0 0.6rem' }}>
-                    {selectedPlayer.isOwner ? 'Owner Controls' : 'Admin Controls'}
-                  </h4>
-                  <div className="ty-row-actions" style={{ marginBottom: '0.75rem' }}>
-                    <button
-                      type="button"
-                      className="ty-btn ty-btn-primary ty-btn-sm"
-                      disabled={playerBusyName === selectedPlayer.name}
-                      onClick={() => openEditPlayer(selectedPlayer)}
-                    >
-                      Edit Settings
-                    </button>
-                    <button
-                      type="button"
-                      className="ty-btn ty-btn-sm"
-                      disabled={playerBusyName === selectedPlayer.name}
-                      onClick={() =>
-                        void quickUpdatePlayer(
-                          selectedPlayer,
-                          { isEnabled: !selectedPlayer.isEnabled },
-                          `${selectedPlayer.name} is now ${!selectedPlayer.isEnabled ? 'active' : 'inactive'}.`
-                        )
-                      }
-                    >
-                      {selectedPlayer.isEnabled ? 'Set Inactive' : 'Activate'}
-                    </button>
-                    <button
-                      type="button"
-                      className="ty-btn ty-btn-sm"
-                      disabled={playerBusyName === selectedPlayer.name}
-                      onClick={() =>
-                        void quickUpdatePlayer(
-                          selectedPlayer,
-                          { isRegisteredForTourney: !selectedPlayer.isRegisteredForTourney },
-                          `${selectedPlayer.name} ${!selectedPlayer.isRegisteredForTourney ? 'registered for' : 'withdrawn from'} tournaments.`
-                        )
-                      }
-                    >
-                      {selectedPlayer.isRegisteredForTourney
-                        ? 'Withdraw from Tournament'
-                        : 'Register for Tournament'}
-                    </button>
-                    <button
-                      type="button"
-                      className="ty-btn ty-btn-sm"
-                      disabled={playerBusyName === selectedPlayer.name || !selectedPlayer.theURL}
-                      onClick={() => void handlePingPlayer(selectedPlayer)}
-                    >
-                      {playerBusyName === selectedPlayer.name ? 'Working…' : 'Ping Player'}
-                    </button>
-                    <label className="ty-btn ty-btn-sm ty-file-btn">
-                      Upload Avatar
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        disabled={playerBusyName === selectedPlayer.name}
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          e.currentTarget.value = '';
-                          if (file) void handleUploadAvatar(selectedPlayer, file);
-                        }}
-                      />
-                    </label>
-                  </div>
-
-                  <div className="ty-owner-grid">
-                    <div>
-                      Endpoint URL:{' '}
-                      <span className="ty-mono">{selectedPlayer.theURL || 'Not configured'}</span>
-                    </div>
-                    <div>Pingable: <strong>{selectedPlayer.isPingable ? 'Yes' : 'No'}</strong></div>
-                    <div>Country: <strong>{selectedPlayer.countryCode || '—'}</strong></div>
-                    <div>
-                      Strikes: <strong>{selectedPlayer.strikes ?? 0}</strong> (ping:{' '}
-                      {selectedPlayer.pingStrikes ?? 0})
-                    </div>
-                    {selectedPlayer.infoError && (
-                      <div>
-                        Last Ping Error: <strong>{selectedPlayer.infoError}</strong>
-                      </div>
-                    )}
-                  </div>
-
-                  {selectedPlayer.infoFull && (
-                    <details style={{ marginTop: '0.5rem' }}>
-                      <summary style={{ cursor: 'pointer', color: 'var(--ggp-text-muted)' }}>
-                        Raw Info Response
-                      </summary>
-                      <pre className="ty-pre">{selectedPlayer.infoFull}</pre>
-                    </details>
-                  )}
-                </div>
-              )}
-            </section>
-          )}
-
-          <section className="ty-card">
-            <div className="ty-row-actions" style={{ justifyContent: 'space-between', marginBottom: '0.75rem' }}>
-              <div className="ty-row-actions" style={{ gap: '0.75rem' }}>
-                <h2 style={{ margin: 0 }}>Directory ({filteredPlayers.length})</h2>
-                <PlayerActivityLegend />
-              </div>
-              <div className="ty-players-controls">
-                {auth.user ? (
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-primary ty-btn-sm"
-                    disabled={!auth.user.emailVerified && !auth.user.isAdmin}
-                    title={
-                      !auth.user.emailVerified && !auth.user.isAdmin
-                        ? 'Verify your email address first to register players.'
-                        : 'Register a new player'
-                    }
-                    onClick={openCreatePlayer}
-                  >
-                    + Register Player
-                  </button>
-                ) : (
-                  auth.authEnabled && (
-                    <button
-                      type="button"
-                      className="ty-btn ty-btn-sm"
-                      onClick={auth.openSignInModal}
-                    >
-                      Sign in to manage players
-                    </button>
-                  )
-                )}
-                {auth.user && (
-                  <label className="ty-toggle-label">
-                    <input
-                      type="checkbox"
-                      checked={myPlayersOnly}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setMyPlayersOnly(checked);
-                        if (activeTab === 'players') {
-                          window.history.replaceState(
-                            null,
-                            '',
-                            `${window.location.pathname}${window.location.search}${checked ? '#players&mine=1' : '#players'}`
-                          );
-                        }
-                      }}
-                    />
-                    My players only
-                  </label>
-                )}
-                <label className="ty-toggle-label">
-                  <input
-                    type="checkbox"
-                    checked={activeFirst}
-                    onChange={(e) => setActiveFirst(e.target.checked)}
-                  />
-                  Active first
-                </label>
-                <input
-                  type="search"
-                  placeholder="Filter players..."
-                  aria-label="Filter players"
-                  value={playerFilter}
-                  onChange={(e) => setPlayerFilter(e.target.value)}
-                  style={{
-                    padding: '0.45rem 0.65rem',
-                    border: '1px solid var(--ggp-border)',
-                    borderRadius: '6px',
-                    background: 'var(--ggp-bg)',
-                    color: 'var(--ggp-text)'
-                  }}
-                />
-              </div>
-            </div>
-
-            {auth.user && !auth.user.emailVerified && !auth.user.isAdmin && (
-              <div style={{ marginBottom: '0.75rem' }}>
-                <AlertBanner tone="warning">
-                  <strong>Email verification required:</strong> Verify your email address to register or edit
-                  players.{' '}
-                  <button
-                    type="button"
-                    className="ggp-auth-text-btn"
-                    onClick={() => {
-                      setVerifyMsg('');
-                      void auth
-                        .resendVerificationEmail()
-                        .then(() => setVerifyMsg('Verification email sent.'))
-                        .catch((err: unknown) =>
-                          setVerifyMsg(err instanceof Error ? err.message : 'Could not send email.')
-                        );
-                    }}
-                  >
-                    Resend verification email
-                  </button>
-                  {verifyMsg ? ` — ${verifyMsg}` : ''}
-                </AlertBanner>
-              </div>
-            )}
-
-            {playerActionMsg && (
-              <div style={{ marginBottom: '0.75rem' }}>
-                <AlertBanner tone="success">{playerActionMsg}</AlertBanner>
-              </div>
-            )}
-            {playerActionErr && (
-              <div style={{ marginBottom: '0.75rem' }}>
-                <AlertBanner tone="danger">{playerActionErr}</AlertBanner>
-              </div>
-            )}
-
-            <DataTable<EnrichedPlayer>
-              caption="Tiltyard registered players directory"
-              rows={filteredPlayers}
-              rowKey={(p) => p.name}
-              emptyMessage={
-                myPlayersOnly
-                  ? 'No players owned by your account yet. Click "+ Register Player" to add one.'
-                  : 'No players match your filter.'
-              }
-              defaultSort={{ key: 'agon', direction: 'desc' }}
-              priorityComparator={(a, b, sort) => {
-                if (!activeFirst || sort?.key === 'status') return 0;
-                const rank = (s: PlayerActivityStatus) => (s === 'active' ? 0 : s === 'recent' ? 1 : 2);
-                return rank(a.activityStatus) - rank(b.activityStatus);
-              }}
-              tieBreakComparator={(a, b) => {
-                if (a.agon !== b.agon) {
-                  if (a.agon == null) return 1;
-                  if (b.agon == null) return -1;
-                  return b.agon - a.agon;
-                }
-                if (a.elo !== b.elo) {
-                  if (a.elo == null) return 1;
-                  if (b.elo == null) return -1;
-                  return b.elo - a.elo;
-                }
-                return a.name.localeCompare(b.name);
-              }}
-              columns={[
-                {
-                  key: 'name',
-                  header: 'Player',
-                  isRowHeader: true,
-                  sortValue: (p) => p.name,
-                  sortType: 'text',
-                  defaultSortDirection: 'asc',
-                  render: (p) => (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedPlayerName(p.name);
-                        setPlayerActionMsg('');
-                        setPlayerActionErr('');
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                      }}
-                      className="ggp-player-inline"
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: 0,
-                        font: 'inherit',
-                        fontWeight: 600,
-                        color: 'var(--ggp-accent)',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      <PlayerStatusDot
-                        status={p.activityStatus}
-                        lastActiveAt={p.resolvedLastActiveAt}
-                      />
-                      <img
-                        className="ty-avatar"
-                        src={
-                          resolveTiltyardAvatarUrl(p.thumbURL || p.imageURL, p.name, {
-                            upgradeThumbSize: true
-                          }) ?? p.thumbURL
-                        }
-                        alt=""
-                        loading="lazy"
-                        onError={(e) => {
-                          const fallback = `/api/players/${encodeURIComponent(p.name)}/avatar.svg`;
-                          if (e.currentTarget.getAttribute('src') !== fallback) {
-                            e.currentTarget.src = fallback;
-                          }
-                        }}
-                      />
-                      <span>{p.name}</span>
-                    </button>
-                  )
-                },
-                {
-                  key: 'agon',
-                  header: 'Agon',
-                  align: 'end',
-                  sortValue: (p) => p.agon,
-                  sortType: 'number',
-                  defaultSortDirection: 'desc',
-                  render: (p) => (p.agon != null ? p.agon.toFixed(3) : '—')
-                },
-                {
-                  key: 'elo',
-                  header: 'Elo',
-                  align: 'end',
-                  sortValue: (p) => p.elo,
-                  sortType: 'number',
-                  defaultSortDirection: 'desc',
-                  render: (p) => (p.elo != null ? formatElo(p.elo) : '—')
-                },
-                {
-                  key: 'gdl',
-                  header: 'GDL',
-                  sortValue: (p) => p.gdlVersion || null,
-                  sortType: 'text',
-                  defaultSortDirection: 'asc',
-                  render: (p) => p.gdlVersion || '—'
-                },
-                {
-                  key: 'status',
-                  header: 'Status',
-                  sortValue: (p) =>
-                    `${p.activityStatus === 'active' ? 0 : p.activityStatus === 'recent' ? 1 : 2}:${p.statusLabel}`,
-                  sortType: 'text',
-                  defaultSortDirection: 'asc',
-                  render: (p) => <StatusBadge tone={toneForPlayerStatus(p)} label={p.statusLabel} />
-                },
-                {
-                  key: 'tourney',
-                  header: 'Tournament',
-                  sortValue: (p) => (p.isRegisteredForTourney ? 1 : 0),
-                  sortType: 'number',
-                  defaultSortDirection: 'desc',
-                  render: (p) => (p.isRegisteredForTourney ? 'Registered' : '—')
-                }
-              ]}
-            />
-          </section>
-        </>
+        <PlayersTab
+          auth={auth}
+          selectedPlayer={selectedPlayer}
+          onSelectPlayerName={setSelectedPlayerName}
+          filteredPlayers={filteredPlayers}
+          playerBusyName={playerBusyName}
+          myPlayersOnly={myPlayersOnly}
+          onToggleMyPlayersOnly={(checked) => {
+            setMyPlayersOnly(checked);
+            if (activeTab === 'players') {
+              window.history.replaceState(
+                null,
+                '',
+                `${window.location.pathname}${window.location.search}${checked ? '#players&mine=1' : '#players'}`
+              );
+            }
+          }}
+          activeFirst={activeFirst}
+          onToggleActiveFirst={setActiveFirst}
+          playerFilter={playerFilter}
+          onChangePlayerFilter={setPlayerFilter}
+          verifyMsg={verifyMsg}
+          onSetVerifyMsg={setVerifyMsg}
+          playerActionMsg={playerActionMsg}
+          playerActionErr={playerActionErr}
+          onClearPlayerMessages={() => {
+            setPlayerActionMsg('');
+            setPlayerActionErr('');
+          }}
+          onOpenCreatePlayer={openCreatePlayer}
+          onOpenEditPlayer={openEditPlayer}
+          onQuickUpdatePlayer={(p, patch, okLabel) => void quickUpdatePlayer(p, patch, okLabel)}
+          onPingPlayer={(p) => void handlePingPlayer(p)}
+          onUploadAvatar={(p, file) => void handleUploadAvatar(p, file)}
+        />
       )}
 
       {!isUnknownPath && activeTab === 'tournaments' && (
-        <>
-          <div className="ty-page-head">
-            <h1 className="ty-page-title">Tournaments</h1>
-            <p className="ty-page-subtitle">
-              Scheduled, active, and completed GGP tournaments hosted on Tiltyard.
-            </p>
-          </div>
-
-          {selectedTournament && (
-            <section className="ty-card ty-detail-drawer" aria-label={`Details for ${selectedTournament.name || selectedTournament.id}`}>
-              <div className="ty-row-actions" style={{ justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0 }}>{selectedTournament.name || selectedTournament.id}</h2>
-                <button className="ty-btn ty-btn-sm" onClick={() => setSelectedTournamentId(null)}>
-                  Close
-                </button>
-              </div>
-              <p>
-                Players:{' '}
-                {selectedTournament.players.length === 0
-                  ? 'None recorded'
-                  : selectedTournament.players.map((pName, idx) => {
-                      const entry = isRealPlayerName(pName) ? playerActivity.getEntry(pName) : null;
-                      return (
-                        <span key={`${pName}-${idx}`}>
-                          {idx > 0 ? ', ' : null}
-                          {entry ? (
-                            <PlayerStatusDot status={entry.status} lastActiveAt={entry.lastActiveAt} size="sm" />
-                          ) : null}
-                          {pName}
-                        </span>
-                      );
-                    })}
-              </p>
-              {selectedTournament.displayData?.standings && (
-                <>
-                  <h3>Standings</h3>
-                  <pre className="ty-pre">
-                    {selectedTournament.displayData.standings
-                      .replace(/<br\s*\/?>/gi, '\n')
-                      .split(/\r?\n/)
-                      .map((line) => {
-                        const cleaned = line.trim();
-                        return selectedTournament.hasFinished
-                          ? cleaned.replace(/\s*\(in contention\)/gi, '')
-                          : cleaned;
-                      })
-                      .filter(Boolean)
-                      .join('\n')}
-                  </pre>
-                </>
-              )}
-              {selectedTournament.adminActions.length > 0 && (
-                <details style={{ marginTop: '0.75rem' }}>
-                  <summary style={{ cursor: 'pointer', color: 'var(--ggp-text-muted)' }}>
-                    Technical log ({selectedTournament.adminActions.length} admin actions)
-                  </summary>
-                  <pre className="ty-pre" style={{ marginTop: '0.5rem' }}>
-                    {selectedTournament.adminActions.join('\n')}
-                  </pre>
-                </details>
-              )}
-
-              {auth.user?.isAdmin && (
-                <div className="ty-admin-section">
-                  <h4 style={{ margin: '0 0 0.6rem' }}>Admin Controls</h4>
-                  <div className="ty-row-actions" style={{ marginBottom: '0.75rem' }}>
-                    {!selectedTournament.hasBegun && !selectedTournament.hasFinished && (
-                      <button
-                        type="button"
-                        className="ty-btn ty-btn-primary ty-btn-sm"
-                        onClick={() =>
-                          void handleUpdateTournamentState(
-                            selectedTournament,
-                            { hasBegun: true, hasFinished: false },
-                            `Started ${selectedTournament.name || selectedTournament.id}.`
-                          )
-                        }
-                      >
-                        Start Tournament
-                      </button>
-                    )}
-                    {!selectedTournament.hasFinished && (
-                      <button
-                        type="button"
-                        className="ty-btn ty-btn-sm"
-                        onClick={() =>
-                          void handleUpdateTournamentState(
-                            selectedTournament,
-                            { hasBegun: true, hasFinished: true },
-                            `Marked ${selectedTournament.name || selectedTournament.id} finished.`
-                          )
-                        }
-                      >
-                        Finish Tournament
-                      </button>
-                    )}
-                    {selectedTournament.hasFinished && (
-                      <button
-                        type="button"
-                        className="ty-btn ty-btn-sm"
-                        onClick={() =>
-                          void handleUpdateTournamentState(
-                            selectedTournament,
-                            { hasBegun: true, hasFinished: false },
-                            `Reopened ${selectedTournament.name || selectedTournament.id}.`
-                          )
-                        }
-                      >
-                        Reopen Tournament
-                      </button>
-                    )}
-                  </div>
-                  <div className="ty-row-actions">
-                    <input
-                      type="text"
-                      placeholder="Enter admin action..."
-                      value={tourneyActionInput}
-                      onChange={(e) => setTourneyActionInput(e.target.value)}
-                      style={{
-                        padding: '0.45rem 0.65rem',
-                        border: '1px solid var(--ggp-border)',
-                        borderRadius: '6px',
-                        background: 'var(--ggp-bg)',
-                        color: 'var(--ggp-text)',
-                        minWidth: '220px'
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="ty-btn ty-btn-sm"
-                      disabled={!tourneyActionInput.trim()}
-                      onClick={() => void handleSubmitTourneyAction(selectedTournament)}
-                    >
-                      Submit Action
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-          )}
-
-          <section className="ty-card">
-            <div className="ty-row-actions" style={{ justifyContent: 'space-between', marginBottom: '0.75rem' }}>
-              <h2 style={{ margin: 0 }}>Tournament directory ({tournaments.length})</h2>
-              {auth.user?.isAdmin && (
-                <button
-                  type="button"
-                  className="ty-btn ty-btn-primary ty-btn-sm"
-                  onClick={() => {
-                    setTourneyDialogError('');
-                    setTourneyDialogOpen(true);
-                  }}
-                >
-                  + New Tournament
-                </button>
-              )}
-            </div>
-            {tourneyMsg && (
-              <div style={{ marginBottom: '0.75rem' }}>
-                <AlertBanner tone="success">{tourneyMsg}</AlertBanner>
-              </div>
-            )}
-            {tourneyErr && (
-              <div style={{ marginBottom: '0.75rem' }}>
-                <AlertBanner tone="danger">{tourneyErr}</AlertBanner>
-              </div>
-            )}
-            <DataTable<TournamentInfo>
-              caption="Tournament directory"
-              rows={tournaments}
-              rowKey={(t) => t.id}
-              emptyMessage="No tournaments found."
-              columns={[
-                {
-                  key: 'name',
-                  header: 'Tournament',
-                  isRowHeader: true,
-                  render: (t) => (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedTournamentId(t.id);
-                        setTourneyMsg('');
-                        setTourneyErr('');
-                      }}
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: 0,
-                        font: 'inherit',
-                        fontWeight: 600,
-                        color: 'var(--ggp-accent)',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {t.name || t.id}
-                    </button>
-                  )
-                },
-                { key: 'players', header: 'Players', render: (t) => String(t.players.length) },
-                {
-                  key: 'state',
-                  header: 'State',
-                  render: (t) => {
-                    const label = t.hasFinished ? 'completed' : t.hasBegun ? 'active' : 'scheduled';
-                    return <StatusBadge tone={toneForStatus(label)} label={label} />;
-                  }
-                }
-              ]}
-            />
-          </section>
-        </>
+        <TournamentsTab
+          isAdmin={Boolean(auth.user?.isAdmin)}
+          tournaments={tournaments}
+          selectedTournament={selectedTournament}
+          onSelectTournamentId={setSelectedTournamentId}
+          playerActivity={playerActivity}
+          tourneyActionInput={tourneyActionInput}
+          onChangeTourneyActionInput={setTourneyActionInput}
+          tourneyMsg={tourneyMsg}
+          tourneyErr={tourneyErr}
+          onClearTourneyMessages={() => {
+            setTourneyMsg('');
+            setTourneyErr('');
+          }}
+          onOpenNewTournament={() => {
+            setTourneyDialogError('');
+            setTourneyDialogOpen(true);
+          }}
+          onUpdateTournamentState={(t, patch, msg) => void handleUpdateTournamentState(t, patch, msg)}
+          onSubmitTourneyAction={(t) => void handleSubmitTourneyAction(t)}
+        />
       )}
 
       {!isUnknownPath && activeTab === 'admin' && (
-        <>
-          <div className="ty-page-head">
-            <h1 className="ty-page-title">Administration Console</h1>
-            <p className="ty-page-subtitle">
-              Scheduler controls, tournament management, and match moderation.
-            </p>
-          </div>
-          {!auth.user ? (
-            <section className="ty-card">
-              <h2>Sign in required</h2>
-              <AlertBanner tone="info">
-                <strong>Sign-in is optional:</strong> Public browsing and casual human play work without sign-in.
-                Sign in with an administrator account to control the scheduler, manage tournaments, or moderate
-                matches.
-              </AlertBanner>
-              <div style={{ marginTop: '0.9rem' }}>
-                <button
-                  type="button"
-                  className="ty-btn ty-btn-primary"
-                  disabled={!auth.authEnabled}
-                  onClick={auth.openSignInModal}
-                >
-                  Sign in as Admin
-                </button>
-              </div>
-            </section>
-          ) : !auth.user.isAdmin ? (
-            <section className="ty-card">
-              <h2>Administrator access required</h2>
-              <AlertBanner tone="info">
-                You are signed in as <strong>{auth.user.email}</strong>. Administrator privileges are required for
-                scheduler controls and tournament creation. You can register and manage your own players from the
-                Players tab.
-              </AlertBanner>
-              <div style={{ marginTop: '0.9rem' }}>
-                <button
-                  type="button"
-                  className="ty-btn"
-                  onClick={() => {
-                    setActiveTab('players');
-                    setMyPlayersOnly(true);
-                    window.location.hash = 'players&mine=1';
-                  }}
-                >
-                  Go to My Players
-                </button>
-              </div>
-            </section>
-          ) : (
-            <>
-              {adminMsg && (
-                <div style={{ marginBottom: '0.75rem' }}>
-                  <AlertBanner tone="success">{adminMsg}</AlertBanner>
-                </div>
-              )}
-              {adminErr && (
-                <div style={{ marginBottom: '0.75rem' }}>
-                  <AlertBanner tone="danger">{adminErr}</AlertBanner>
-                </div>
-              )}
-
-              <div className="ty-metrics">
-                <MetricCard
-                  label="Active Players"
-                  value={adminSummary ? `${adminSummary.activePlayers} / ${adminSummary.totalPlayers}` : players.length}
-                  detail={
-                    adminSummary
-                      ? `${adminSummary.erroredPlayers} with ping errors`
-                      : 'Loading summary…'
-                  }
-                />
-                <MetricCard
-                  label="Tournament Registered"
-                  value={adminSummary ? adminSummary.tourneyRegisteredPlayers : '—'}
-                  detail="Active players opted in"
-                />
-                <MetricCard
-                  label="Active Matches"
-                  value={adminSummary ? adminSummary.activeMatches : matches.filter((m) => !m.isCompleted && !m.isAborted).length}
-                  detail={`${matches.length} recent hosted`}
-                />
-                <MetricCard
-                  label="Tournaments"
-                  value={adminSummary ? adminSummary.totalTournaments : tournaments.length}
-                  detail={
-                    adminSummary
-                      ? `${adminSummary.activeTournaments} active · ${adminSummary.scheduledTournaments} scheduled`
-                      : 'Loading…'
-                  }
-                />
-              </div>
-
-              <section className="ty-card">
-                <h2>Scheduler Controls</h2>
-                <p>
-                  Current mode:{' '}
-                  <StatusBadge
-                    tone={!scheduler.isDrained ? 'success' : 'info'}
-                    label={
-                      !scheduler.isDrained
-                        ? 'Running'
-                        : scheduler.isDrainedExceptTournament
-                          ? 'Tournaments Only'
-                          : 'Paused'
-                    }
-                  />
-                </p>
-                <div className="ty-row-actions">
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-primary ty-btn-sm"
-                    disabled={adminBusy}
-                    onClick={() =>
-                      void handleSetScheduler(
-                        { isDrained: false, isDrainedExceptTournament: false },
-                        'Scheduler unpaused (running all matches).'
-                      )
-                    }
-                  >
-                    Unpause Scheduler (Run All)
-                  </button>
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-sm"
-                    disabled={adminBusy}
-                    onClick={() =>
-                      void handleSetScheduler(
-                        { isDrained: true, isDrainedExceptTournament: true },
-                        'Scheduler set to tournaments-only mode.'
-                      )
-                    }
-                  >
-                    Tournaments Only
-                  </button>
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-sm"
-                    disabled={adminBusy}
-                    onClick={() =>
-                      void handleSetScheduler(
-                        { isDrained: true, isDrainedExceptTournament: false },
-                        'Scheduler paused (drained).'
-                      )
-                    }
-                  >
-                    Pause Scheduler (Drain)
-                  </button>
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-sm"
-                    disabled={adminBusy}
-                    onClick={() => void handleRunSchedulerCheck()}
-                  >
-                    Run Scheduling Check
-                  </button>
-                </div>
-              </section>
-
-              <section className="ty-card">
-                <div className="ty-row-actions" style={{ justifyContent: 'space-between', marginBottom: '0.75rem' }}>
-                  <h2 style={{ margin: 0 }}>Tournaments &amp; Players</h2>
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-primary ty-btn-sm"
-                    onClick={() => {
-                      setTourneyDialogError('');
-                      setTourneyDialogOpen(true);
-                    }}
-                  >
-                    + Create Tournament
-                  </button>
-                </div>
-                <p style={{ marginTop: 0 }}>
-                  Signed in as admin <strong>{auth.user.email}</strong>. You can edit, ping, activate, or deactivate
-                  any registered player from the Players tab.
-                </p>
-                <div className="ty-row-actions">
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-sm"
-                    onClick={() => {
-                      setActiveTab('players');
-                      window.location.hash = 'players';
-                    }}
-                  >
-                    Manage Players
-                  </button>
-                  <button
-                    type="button"
-                    className="ty-btn ty-btn-sm"
-                    onClick={() => {
-                      setActiveTab('tournaments');
-                      window.location.hash = 'tournaments';
-                    }}
-                  >
-                    Manage Tournaments
-                  </button>
-                </div>
-              </section>
-
-              <section className="ty-card">
-                <DataTable<MatchSummary>
-                  caption="Hosted Matches Moderation"
-                  rows={matches}
-                  rowKey={(m) => m.matchKey}
-                  emptyMessage="No hosted matches right now."
-                  columns={[
-                    { key: 'game', header: 'Game', isRowHeader: true, render: (m) => m.gameName },
-                    { key: 'players', header: 'Players', render: (m) => m.playerNames.join(' vs ') },
-                    { key: 'step', header: 'Step', render: (m) => String(m.step) },
-                    {
-                      key: 'status',
-                      header: 'Status',
-                      render: (m) => {
-                        const lifecycle = getMatchLifecycleStatus(m);
-                        const label = lifecycle === 'in_progress' ? 'active' : lifecycle;
-                        return <StatusBadge tone={toneForStatus(label)} label={label} />;
-                      }
-                    },
-                    {
-                      key: 'actions',
-                      header: 'Action',
-                      render: (m) =>
-                        !m.isCompleted && !m.isAborted ? (
-                          <button
-                            type="button"
-                            className="ty-btn ty-btn-danger ty-btn-sm"
-                            disabled={adminBusy}
-                            onClick={() => void handleAdminAbortMatch(m.matchKey)}
-                          >
-                            Abort
-                          </button>
-                        ) : (
-                          '—'
-                        )
-                    }
-                  ]}
-                />
-              </section>
-            </>
-          )}
-        </>
+        <AdminTab
+          auth={auth}
+          adminSummary={adminSummary}
+          playersCount={players.length}
+          tournamentsCount={tournaments.length}
+          matches={matches}
+          scheduler={scheduler}
+          adminBusy={adminBusy}
+          adminMsg={adminMsg}
+          adminErr={adminErr}
+          onSetScheduler={(next, msg) => void handleSetScheduler(next, msg)}
+          onRunSchedulerCheck={() => void handleRunSchedulerCheck()}
+          onOpenNewTournament={() => {
+            setTourneyDialogError('');
+            setTourneyDialogOpen(true);
+          }}
+          onNavigateTab={navigateTab}
+          onAdminAbortMatch={(key) => void handleAdminAbortMatch(key)}
+          onGoToMyPlayers={() => {
+            setMyPlayersOnly(true);
+            navigateTab('players', '&mine=1');
+          }}
+        />
       )}
 
       <PlayerEditorDialog

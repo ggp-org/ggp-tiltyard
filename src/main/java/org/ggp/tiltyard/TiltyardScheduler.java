@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import org.ggp.base.server.request.RequestBuilder;
@@ -163,6 +165,10 @@ public final class TiltyardScheduler {
      * ({@code available} or {@code busy}), updates {@code lastActiveAt} and ping strikes, and persists.
      */
     public PingOutcome pingAndPersistPlayer(PlayerRecord player, boolean applyAutoDisable) {
+        return pingAndPersistPlayer(player, applyAutoDisable, null);
+    }
+
+    PingOutcome pingAndPersistPlayer(PlayerRecord player, boolean applyAutoDisable, AtomicBoolean cancelled) {
         long now = System.currentTimeMillis();
         String rawUrl = player.url() == null ? "" : player.url().trim();
         if (rawUrl.isEmpty()) {
@@ -205,31 +211,42 @@ public final class TiltyardScheduler {
             infoError = e.getClass().getSimpleName();
         }
 
-        int nextPingStrikes;
-        boolean nextEnabled = player.enabled();
-        long nextLastActiveAt = player.lastActiveAt();
-        if (validPing) {
-            nextPingStrikes = 0;
-            nextLastActiveAt = now;
-        } else {
-            nextPingStrikes = player.pingStrikes() + 1;
-            if (applyAutoDisable && player.enabled() && nextPingStrikes >= PlayerRecord.PING_STRIKES_BEFORE_DISABLING) {
-                nextEnabled = false;
-                infoStatus = "";
-                LOG.info("Auto-disabling player {} after {} consecutive failed pings ({})",
-                    player.name(), nextPingStrikes, infoError);
-            }
+        if (cancelled != null && cancelled.get()) {
+            LOG.debug("Skipping ping persistence for {} because ping timed out.", player.name());
+            return new PingOutcome(player, validPing, validPing && "available".equals(infoStatus));
         }
 
-        PlayerRecord updated = player.withPingResult(
-            infoStatus,
-            infoError,
-            infoFull,
-            nextPingStrikes,
-            nextEnabled,
-            nextLastActiveAt
-        );
-        store.savePlayer(updated);
+        final String finalStatus = infoStatus;
+        final String finalError = infoError;
+        final String finalInfoFull = infoFull;
+        final boolean finalValidPing = validPing;
+        Optional<PlayerRecord> savedOpt = store.updatePlayer(player.name(), current -> {
+            int nextPingStrikes;
+            boolean nextEnabled = current.enabled();
+            long nextLastActiveAt = current.lastActiveAt();
+            String statusToSave = finalStatus;
+            if (finalValidPing) {
+                nextPingStrikes = 0;
+                nextLastActiveAt = now;
+            } else {
+                nextPingStrikes = current.pingStrikes() + 1;
+                if (applyAutoDisable && current.enabled() && nextPingStrikes >= PlayerRecord.PING_STRIKES_BEFORE_DISABLING) {
+                    nextEnabled = false;
+                    statusToSave = "";
+                    LOG.info("Auto-disabling player {} after {} consecutive failed pings ({})",
+                        current.name(), nextPingStrikes, finalError);
+                }
+            }
+            return current.withPingResult(
+                statusToSave,
+                finalError,
+                finalInfoFull,
+                nextPingStrikes,
+                nextEnabled,
+                nextLastActiveAt
+            );
+        });
+        PlayerRecord updated = savedOpt.orElse(player);
         return new PingOutcome(updated, validPing, validPing && "available".equals(infoStatus));
     }
 
@@ -248,27 +265,24 @@ public final class TiltyardScheduler {
                 continue;
             }
             String name = outcome.playerNames().get(i);
-            Optional<PlayerRecord> playerOpt = store.getPlayer(name);
-            if (playerOpt.isEmpty()) {
-                continue;
-            }
-            PlayerRecord p = playerOpt.get();
             int legalMoves = outcome.legalMoveCounts().get(i);
             boolean healthyParticipation = legalMoves >= (outcome.totalSteps() + 1) / 2;
-            if (healthyParticipation) {
-                PlayerRecord updated = isScheduledContinuous
-                    ? p.withMatchStrikeResult(0, 0, p.enabled(), now)
-                    : p.withMatchStrikeResult(p.strikes(), p.pingStrikes(), p.enabled(), now);
-                store.savePlayer(updated);
-            } else if (outcome.completed() && isScheduledContinuous) {
-                int nextStrikes = p.strikes() + 1;
-                boolean nextEnabled = p.enabled() && nextStrikes < PlayerRecord.STRIKES_BEFORE_DISABLING;
-                if (!nextEnabled && p.enabled()) {
-                    LOG.info("Auto-disabling player {} after {} match strikes", p.name(), nextStrikes);
+            store.updatePlayer(name, p -> {
+                if (healthyParticipation) {
+                    return isScheduledContinuous
+                        ? p.withMatchStrikeResult(0, 0, p.enabled(), now)
+                        : p.withMatchStrikeResult(p.strikes(), p.pingStrikes(), p.enabled(), now);
                 }
-                PlayerRecord updated = p.withMatchStrikeResult(nextStrikes, p.pingStrikes(), nextEnabled, p.lastActiveAt());
-                store.savePlayer(updated);
-            }
+                if (outcome.completed() && isScheduledContinuous) {
+                    int nextStrikes = p.strikes() + 1;
+                    boolean nextEnabled = p.enabled() && nextStrikes < PlayerRecord.STRIKES_BEFORE_DISABLING;
+                    if (!nextEnabled && p.enabled()) {
+                        LOG.info("Auto-disabling player {} after {} match strikes", p.name(), nextStrikes);
+                    }
+                    return p.withMatchStrikeResult(nextStrikes, p.pingStrikes(), nextEnabled, p.lastActiveAt());
+                }
+                return null;
+            });
         }
     }
 
@@ -312,28 +326,54 @@ public final class TiltyardScheduler {
                     List.of()
                 );
             }
+            java.util.concurrent.atomic.AtomicBoolean leaseLost = new java.util.concurrent.atomic.AtomicBoolean(false);
             ScheduledFuture<?> renewal = leaseRenewer.scheduleAtFixedRate(() -> {
                 try {
-                    store.renewSchedulingLease(leaseOwner, System.currentTimeMillis(), LEASE_TTL_MS);
+                    if (!store.renewSchedulingLease(leaseOwner, System.currentTimeMillis(), LEASE_TTL_MS)) {
+                        leaseLost.set(true);
+                        LOG.warn("Lost scheduling lease {}; stopping new match creation for this round.", leaseOwner);
+                    }
                 } catch (Throwable t) {
+                    leaseLost.set(true);
                     LOG.warn("Failed renewing scheduling lease: {}", t.getMessage());
                 }
             }, LEASE_RENEW_SECONDS, LEASE_RENEW_SECONDS, TimeUnit.SECONDS);
+            boolean leaseReleased = false;
             try {
-                return runSchedulingRoundLocked(awaitCompletion, maxMatchDuration);
-            } finally {
+                StartPhaseResult phase = runSchedulingStartPhase(leaseLost);
                 renewal.cancel(false);
                 store.releaseSchedulingLease(leaseOwner);
+                leaseReleased = true;
+                if (phase.earlyResult != null) {
+                    return phase.earlyResult;
+                }
+                // Release lease before awaiting match completion so subsequent cron rounds are not blocked for 28 min,
+                // while keeping this HTTP request alive so Cloud Run keeps CPU allocated for the active matches.
+                return awaitScheduledMatches(phase, awaitCompletion, maxMatchDuration);
+            } finally {
+                renewal.cancel(false);
+                if (!leaseReleased) {
+                    store.releaseSchedulingLease(leaseOwner);
+                }
             }
         } finally {
             roundLock.unlock();
         }
     }
 
-    private RoundResult runSchedulingRoundLocked(boolean awaitCompletion, Duration maxMatchDuration) {
+    private record StartPhaseResult(
+        RoundResult earlyResult,
+        int pingedCount,
+        int activeCount,
+        int availableCount,
+        List<StartedMatchHandle> started
+    ) {}
+
+    private StartPhaseResult runSchedulingStartPhase(java.util.concurrent.atomic.AtomicBoolean leaseLost) {
         List<PlayerRecord> allPlayers = store.listPlayers();
-        Set<String> busyPlayers = matchHost.busyPlayerNames();
         long now = System.currentTimeMillis();
+        Set<String> busyPlayers = new HashSet<>(matchHost.busyPlayerNames());
+        busyPlayers.addAll(store.listBusyPlayerNames(now));
 
         // 1. Refresh online status for all enabled, pingable players not currently in a hosted match
         List<CompletableFuture<PlayerRecord>> pingFutures = new ArrayList<>();
@@ -345,16 +385,24 @@ public final class TiltyardScheduler {
             }
             if (busyPlayers.contains(p.name())) {
                 if (p.lastActiveAt() < now - 60_000L) {
-                    PlayerRecord touched = p.withMatchStrikeResult(p.strikes(), 0, p.enabled(), now);
-                    store.savePlayer(touched);
-                    refreshed.put(p.name(), touched);
+                    Optional<PlayerRecord> touched = store.updatePlayer(
+                        p.name(),
+                        cur -> cur.withMatchStrikeResult(cur.strikes(), 0, cur.enabled(), now)
+                    );
+                    touched.ifPresent(rec -> refreshed.put(rec.name(), rec));
                 }
                 continue;
             }
             if (p.pingable()) {
+                AtomicBoolean timedOut = new AtomicBoolean(false);
                 pingFutures.add(
-                    CompletableFuture.supplyAsync(() -> pingAndPersistPlayer(p, true).updated(), executor)
-                        .completeOnTimeout(p, 8, TimeUnit.SECONDS)
+                    CompletableFuture.supplyAsync(() -> pingAndPersistPlayer(p, true, timedOut).updated(), executor)
+                        .orTimeout(8, TimeUnit.SECONDS)
+                        .exceptionally(ex -> {
+                            timedOut.set(true);
+                            LOG.warn("Ping timed out for player {}: {}", p.name(), ex.getMessage());
+                            return p;
+                        })
                 );
             }
         }
@@ -375,58 +423,34 @@ public final class TiltyardScheduler {
 
         TiltyardStore.SchedulerState state = store.getSchedulerState();
         if (state.isDrained() && !state.isDrainedExceptTournament()) {
-            return new RoundResult(
+            return new StartPhaseResult(new RoundResult(
                 "paused",
                 "Scheduler is paused (drained); pinged " + pingedCount + " players, no matches started.",
-                true,
-                false,
-                pingedCount,
-                activeCount,
-                available.size(),
-                matchHost.activeMatchCount(),
-                List.of()
-            );
+                true, false, pingedCount, activeCount, available.size(), matchHost.activeMatchCount(), List.of()
+            ), pingedCount, activeCount, available.size(), List.of());
         }
         if (state.isDrainedExceptTournament()) {
-            return new RoundResult(
+            return new StartPhaseResult(new RoundResult(
                 "tournaments_only",
                 "Scheduler is in tournaments-only mode; pinged " + pingedCount + " players (" + available.size() + " available).",
-                state.isDrained(),
-                true,
-                pingedCount,
-                activeCount,
-                available.size(),
-                matchHost.activeMatchCount(),
-                List.of()
-            );
+                state.isDrained(), true, pingedCount, activeCount, available.size(), matchHost.activeMatchCount(), List.of()
+            ), pingedCount, activeCount, available.size(), List.of());
         }
         if (available.isEmpty()) {
-            return new RoundResult(
+            return new StartPhaseResult(new RoundResult(
                 "idle",
                 "No available players to schedule (pinged " + pingedCount + " players, " + matchHost.activeMatchCount() + " active matches).",
-                false,
-                false,
-                pingedCount,
-                activeCount,
-                0,
-                matchHost.activeMatchCount(),
-                List.of()
-            );
+                false, false, pingedCount, activeCount, 0, matchHost.activeMatchCount(), List.of()
+            ), pingedCount, activeCount, 0, List.of());
         }
 
         Optional<JsonNode> metadataOpt = gamesMetadataSupplier.get();
         if (metadataOpt.isEmpty() || !metadataOpt.get().isObject()) {
-            return new RoundResult(
+            return new StartPhaseResult(new RoundResult(
                 "error",
                 "Game repository metadata is temporarily unavailable; could not select a game.",
-                false,
-                false,
-                pingedCount,
-                activeCount,
-                available.size(),
-                matchHost.activeMatchCount(),
-                List.of()
-            );
+                false, false, pingedCount, activeCount, available.size(), matchHost.activeMatchCount(), List.of()
+            ), pingedCount, activeCount, available.size(), List.of());
         }
         JsonNode metadata = metadataOpt.get();
 
@@ -436,8 +460,10 @@ public final class TiltyardScheduler {
         List<StartedMatchHandle> started = new ArrayList<>();
 
         for (int roundIdx = 0; roundIdx < MAX_MATCHES_PER_ROUND && !remaining.isEmpty(); roundIdx++) {
-            // If only 1 player remains and we already scheduled at least one match this round, stop
-            // so we don't needlessly burn a slot on a 1-bot-vs-Random filler when another match is already running.
+            if (leaseLost.get()) {
+                LOG.warn("Aborting remaining match starts because scheduling lease was lost.");
+                break;
+            }
             if (roundIdx > 0 && remaining.size() < 2) {
                 break;
             }
@@ -458,7 +484,6 @@ public final class TiltyardScheduler {
                 playerCodes.add("random");
                 playerNames.add("Random");
             }
-            // Shuffle seat order so Random doesn't always take the last role
             List<Integer> order = new ArrayList<>(playerCodes.size());
             for (int i = 0; i < playerCodes.size(); i++) order.add(i);
             Collections.shuffle(order, random);
@@ -489,18 +514,21 @@ public final class TiltyardScheduler {
         }
 
         if (started.isEmpty()) {
-            return new RoundResult(
+            return new StartPhaseResult(new RoundResult(
                 "idle",
                 "Could not start a scheduled match this round.",
-                false,
-                false,
-                pingedCount,
-                activeCount,
-                available.size(),
-                matchHost.activeMatchCount(),
-                List.of()
-            );
+                false, false, pingedCount, activeCount, available.size(), matchHost.activeMatchCount(), List.of()
+            ), pingedCount, activeCount, available.size(), List.of());
         }
+
+        return new StartPhaseResult(null, pingedCount, activeCount, available.size(), started);
+    }
+
+    private RoundResult awaitScheduledMatches(StartPhaseResult phase, boolean awaitCompletion, Duration maxMatchDuration) {
+        List<StartedMatchHandle> started = phase.started();
+        int pingedCount = phase.pingedCount();
+        int activeCount = phase.activeCount();
+        int availableCount = phase.availableCount();
 
         // 3. Optionally wait for started matches to finish & publish (keeps Cloud Run CPU active!)
         List<ScheduledMatchSummary> summaries;
@@ -534,15 +562,7 @@ public final class TiltyardScheduler {
             : "Started " + summaries.size() + " scheduled match(es); pinged " + pingedCount + " players.";
 
         return new RoundResult(
-            "scheduled",
-            msg,
-            false,
-            false,
-            pingedCount,
-            activeCount,
-            available.size(),
-            matchHost.activeMatchCount(),
-            summaries
+            "scheduled", msg, false, false, pingedCount, activeCount, availableCount, matchHost.activeMatchCount(), summaries
         );
     }
 
@@ -584,23 +604,7 @@ public final class TiltyardScheduler {
             }
         }
 
-        // Second pass: any game in metadata with 1..4 roles
-        List<SelectedGame> fallback = new ArrayList<>();
-        Iterator<Map.Entry<String, JsonNode>> fields = metadata.fields();
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> entry = fields.next();
-            JsonNode meta = entry.getValue();
-            if (meta == null || !meta.isObject()) continue;
-            int numRoles = meta.path("numRoles").asInt(0);
-            int version = meta.path("version").asInt(0);
-            if (numRoles >= 1 && numRoles <= Math.max(2, availablePlayerCount)) {
-                String url = config.gameRepoUrl() + "games/" + entry.getKey() + "/v" + version + "/";
-                fallback.add(new SelectedGame(entry.getKey(), url, numRoles));
-            }
-        }
-        if (fallback.isEmpty()) {
-            return Optional.empty();
-        }
-        return Optional.of(fallback.get(random.nextInt(fallback.size())));
+        // Restrict scheduled games to the curated safe allowlist so heavy prover games are never picked.
+        return Optional.empty();
     }
 }

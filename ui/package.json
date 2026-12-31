@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.json && vite build",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.json && vite build && node -e \"const fs=require('fs');fs.copyFileSync('public/sitemap.xml','../hosting-public/sitemap.xml')\"",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -14,10 +16,18 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "jsdom": "^25.0.1",
     "typescript": "^5.7.2",
-    "vite": "^6.0.6"
+    "typescript-eslint": "^8.79.0",
+    "vite": "^6.0.6",
+    "vitest": "^3.2.7"
   }
 }

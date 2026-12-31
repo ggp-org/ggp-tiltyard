@@ -29,7 +29,9 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
     public static final String SCHEDULER_KEY = "SchedulerConfig";
     public static final String SCHEDULER_LEASE_KIND = "SchedulerLease";
     public static final String SCHEDULER_LEASE_KEY = "default";
+    public static final String ACTIVE_PLAYER_BUSY_KIND = "ActivePlayerBusy";
     public static final String BUG_REPORT_CONTACT_KIND = "BugReportContact";
+    private static final int MAX_TX_ATTEMPTS = 5;
 
     private final Datastore datastore;
 
@@ -61,8 +63,12 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
 
     @Override
     public void savePlayer(PlayerRecord p) {
+        datastore.put(buildPlayerEntity(p));
+    }
+
+    private Entity buildPlayerEntity(PlayerRecord p) {
         Key key = datastore.newKeyFactory().setKind(PLAYER_KIND).newKey(p.name());
-        Entity.Builder b = Entity.newBuilder(key)
+        return Entity.newBuilder(key)
             .set("theName", p.name())
             .set("theURL", nullToEmpty(p.url()))
             .set("isEnabled", p.enabled())
@@ -84,8 +90,154 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
             .set("avatarObjectKey", nullToEmpty(p.avatarObjectKey()))
             .set("theOwnerEmails", toStringListValue(p.ownerEmails()))
             .set("theOwnerLocalIds", toStringListValue(p.ownerLocalIds()))
-            .set("lastActiveAt", p.lastActiveAt());
-        datastore.put(b.build());
+            .set("lastActiveAt", p.lastActiveAt())
+            .build();
+    }
+
+    @Override
+    public boolean createPlayerIfAbsent(PlayerRecord record) {
+        if (record == null || record.name() == null || record.name().isBlank()) {
+            return false;
+        }
+        Key key = datastore.newKeyFactory().setKind(PLAYER_KIND).newKey(record.name());
+        for (int attempt = 1; attempt <= MAX_TX_ATTEMPTS; attempt++) {
+            Transaction tx = datastore.newTransaction();
+            try {
+                if (tx.get(key) != null) {
+                    tx.rollback();
+                    return false;
+                }
+                tx.put(buildPlayerEntity(record));
+                tx.commit();
+                return true;
+            } catch (DatastoreException e) {
+                if (tx.isActive()) tx.rollback();
+                if (!isRetryable(e) || attempt == MAX_TX_ATTEMPTS) throw e;
+                sleepBackoff(attempt);
+            } finally {
+                if (tx.isActive()) tx.rollback();
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public Optional<PlayerRecord> updatePlayer(String name, java.util.function.UnaryOperator<PlayerRecord> mutator) {
+        if (name == null || name.isBlank()) {
+            return Optional.empty();
+        }
+        Key key = datastore.newKeyFactory().setKind(PLAYER_KIND).newKey(name);
+        for (int attempt = 1; attempt <= MAX_TX_ATTEMPTS; attempt++) {
+            Transaction tx = datastore.newTransaction();
+            try {
+                Entity existing = tx.get(key);
+                if (existing == null) {
+                    tx.rollback();
+                    return Optional.empty();
+                }
+                PlayerRecord current = fromPlayerEntity(existing);
+                PlayerRecord updated = mutator.apply(current);
+                if (updated == null) {
+                    tx.rollback();
+                    return Optional.of(current);
+                }
+                tx.put(buildPlayerEntity(updated));
+                tx.commit();
+                return Optional.of(updated);
+            } catch (DatastoreException e) {
+                if (tx.isActive()) tx.rollback();
+                if (!isRetryable(e) || attempt == MAX_TX_ATTEMPTS) throw e;
+                sleepBackoff(attempt);
+            } finally {
+                if (tx.isActive()) tx.rollback();
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public Set<String> listBusyPlayerNames(long nowMs) {
+        Query<Entity> query = Query.newEntityQueryBuilder()
+            .setKind(ACTIVE_PLAYER_BUSY_KIND)
+            .build();
+        QueryResults<Entity> results = datastore.run(query);
+        Set<String> busy = new HashSet<>();
+        while (results.hasNext()) {
+            Entity entity = results.next();
+            long expiresAtMs = DatastoreClients.getLongOrDefault(entity, "expiresAtMs", 0L);
+            if (expiresAtMs > nowMs && entity.getKey().hasName()) {
+                busy.add(entity.getKey().getName());
+            }
+        }
+        return busy;
+    }
+
+    @Override
+    public boolean tryMarkPlayerBusy(String playerName, String matchKey, long nowMs, long ttlMs) {
+        if (playerName == null || playerName.isBlank() || matchKey == null || matchKey.isBlank() || ttlMs <= 0L) {
+            return false;
+        }
+        Key key = datastore.newKeyFactory().setKind(ACTIVE_PLAYER_BUSY_KIND).newKey(playerName);
+        Transaction tx = datastore.newTransaction();
+        try {
+            Entity existing = tx.get(key);
+            if (existing != null) {
+                String existingMatch = DatastoreClients.getStringOrDefault(existing, "matchKey", "");
+                long expiresAtMs = DatastoreClients.getLongOrDefault(existing, "expiresAtMs", 0L);
+                if (!matchKey.equals(existingMatch) && expiresAtMs > nowMs) {
+                    tx.rollback();
+                    return false;
+                }
+            }
+            long expiresAtMs = nowMs + ttlMs;
+            com.google.cloud.Timestamp expireTs = com.google.cloud.Timestamp.ofTimeSecondsAndNanos(
+                expiresAtMs / 1000L, (int) ((expiresAtMs % 1000L) * 1_000_000L)
+            );
+            Entity marker = Entity.newBuilder(key)
+                .set("matchKey", matchKey)
+                .set("expiresAtMs", expiresAtMs)
+                .set("updatedAtMs", nowMs)
+                .set("expireAt", expireTs)
+                .build();
+            tx.put(marker);
+            tx.commit();
+            return true;
+        } catch (DatastoreException e) {
+            if (tx.isActive()) tx.rollback();
+            return false;
+        }
+    }
+
+    @Override
+    public void clearPlayerBusy(String playerName, String matchKey) {
+        if (playerName == null || playerName.isBlank() || matchKey == null || matchKey.isBlank()) {
+            return;
+        }
+        Key key = datastore.newKeyFactory().setKind(ACTIVE_PLAYER_BUSY_KIND).newKey(playerName);
+        Transaction tx = datastore.newTransaction();
+        try {
+            Entity existing = tx.get(key);
+            if (existing != null && matchKey.equals(DatastoreClients.getStringOrDefault(existing, "matchKey", ""))) {
+                tx.delete(key);
+                tx.commit();
+            } else {
+                tx.rollback();
+            }
+        } catch (DatastoreException e) {
+            if (tx.isActive()) tx.rollback();
+        }
+    }
+
+    private static boolean isRetryable(DatastoreException e) {
+        return e.getCode() == 10 || e.getCode() == 4; // ABORTED or DEADLINE_EXCEEDED
+    }
+
+    private static void sleepBackoff(int attempt) {
+        try {
+            Thread.sleep(25L * attempt);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Override

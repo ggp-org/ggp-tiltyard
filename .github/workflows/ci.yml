@@ -41,10 +41,11 @@ jobs:
           path: ggp-website
           fetch-depth: 1
 
-      - name: Verify ggp-sandbox assets match canonical @ggp/ui copies
+      - name: Verify ggp-sandbox and sitemap assets match canonical copies
         run: |
           cmp -s ggp-tiltyard/ui/public/ggp-sandbox.html ggp-website/packages/ggp-ui/public/ggp-sandbox.html
           cmp -s ggp-tiltyard/ui/public/ggp-sandbox.js ggp-website/packages/ggp-ui/public/ggp-sandbox.js
+          cmp -s ggp-tiltyard/ui/public/sitemap.xml ggp-tiltyard/hosting-public/sitemap.xml
 
       - name: Resolve ggp-base commit SHA
         id: base_sha
@@ -84,11 +85,13 @@ jobs:
       - name: Publish ggp-cloud-common locally
         run: gradle -p ggp-appengine publishToMavenLocal
 
-      - name: Build @ggp/ui and ggp-tiltyard UI
+      - name: Build @ggp/ui and lint, test, build ggp-tiltyard UI
         run: |
           npm --prefix ggp-website/packages/ggp-ui ci --prefer-offline --no-audit --no-fund
           npm --prefix ggp-website/packages/ggp-ui run build
           npm --prefix ggp-tiltyard/ui ci --prefer-offline --no-audit --no-fund
+          npm --prefix ggp-tiltyard/ui run lint
+          npm --prefix ggp-tiltyard/ui run test
           npm --prefix ggp-tiltyard/ui run build
 
       - name: Test ggp-tiltyard

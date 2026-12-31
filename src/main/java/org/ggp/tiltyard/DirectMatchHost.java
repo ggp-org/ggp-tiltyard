@@ -167,6 +167,7 @@ public final class DirectMatchHost {
         final List<Boolean> isHuman;
         final List<Boolean> isRandom;
         final Map<Integer, String> seatTokens; // secret 256-bit capability tokens
+        final Set<String> registeredBusyPlayers;
         final String spectatorAuthToken; // stable per-match token required by matches.ggp.org updates
         final Object publishLock = new Object();
         final String[] pendingMoves;
@@ -196,7 +197,8 @@ public final class DirectMatchHost {
             List<String> playerUrls,
             List<Boolean> isHuman,
             List<Boolean> isRandom,
-            Map<Integer, String> seatTokens
+            Map<Integer, String> seatTokens,
+            Set<String> registeredBusyPlayers
         ) {
             this.matchKey = matchKey;
             this.matchId = matchId;
@@ -210,6 +212,7 @@ public final class DirectMatchHost {
             this.isHuman = isHuman;
             this.isRandom = isRandom;
             this.seatTokens = seatTokens;
+            this.registeredBusyPlayers = registeredBusyPlayers == null ? Set.of() : Set.copyOf(registeredBusyPlayers);
             this.spectatorAuthToken = CryptoTokens.generateToken(16);
             this.pendingMoves = new String[roleNames.size()];
             this.pendingErrors = new String[roleNames.size()];
@@ -267,11 +270,27 @@ public final class DirectMatchHost {
         }
     }
 
+    private static final long BUSY_MARKER_TTL_MS = 30L * 60L * 1000L;
+    private volatile TiltyardStore busyStore;
+
     public void setCompletionListener(Consumer<MatchOutcome> completionListener) {
         this.completionListener = completionListener;
     }
 
+    public void setBusyStore(TiltyardStore busyStore) {
+        this.busyStore = busyStore;
+    }
+
+    public boolean isMatchActive(String matchKey) {
+        return matchKey != null && activeMatches.containsKey(matchKey);
+    }
+
     private final java.util.concurrent.atomic.AtomicInteger gamesLoading = new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile java.util.function.Function<String, Game> gameLoaderOverride;
+
+    void setGameLoaderForTest(java.util.function.Function<String, Game> loader) {
+        this.gameLoaderOverride = loader;
+    }
 
     public StartMatchResult startMatch(StartMatchRequest req, List<PlayerRecord> registeredPlayers) throws Exception {
         reapIdleAndExpiredMatches();
@@ -282,7 +301,8 @@ public final class DirectMatchHost {
         String normalizedGameUrl = validateAndNormalizeGameUrl(req.gameUrl());
         gamesLoading.incrementAndGet();
         try {
-            Game game = loadGameFromUrl(normalizedGameUrl);
+            java.util.function.Function<String, Game> loader = this.gameLoaderOverride;
+            Game game = loader != null ? loader.apply(normalizedGameUrl) : loadGameFromUrl(normalizedGameUrl);
             return startMatchWithGame(req, normalizedGameUrl, game, registeredPlayers);
         } finally {
             gamesLoading.decrementAndGet();
@@ -301,7 +321,15 @@ public final class DirectMatchHost {
     ) throws Exception {
         ActiveMatch active;
         Map<Integer, String> seatTokens = new HashMap<>();
-        Set<String> busyNow = busyPlayerNames();
+        Set<String> busyNow = new HashSet<>(busyPlayerNames());
+        TiltyardStore distStore = this.busyStore;
+        long claimNowMs = System.currentTimeMillis();
+        if (distStore != null) {
+            busyNow.addAll(distStore.listBusyPlayerNames(claimNowMs));
+        }
+        List<String> claimedBusyPlayers = new ArrayList<>();
+        String claimedMatchKey = CryptoTokens.generateToken(16);
+        boolean matchRegistered = false;
         gdlPoolLock.readLock().lock();
         try {
             List<Role> roles = Role.computeRoles(game.getRules());
@@ -345,6 +373,12 @@ public final class DirectMatchHost {
                     if (!"tiltyard_continuous".equals(req.tournamentName()) && busyNow.contains(p.name())) {
                         throw new CapacityExceededException("Player is currently busy in another match: " + p.name());
                     }
+                    if (distStore != null && !claimedBusyPlayers.contains(p.name())) {
+                        if (!distStore.tryMarkPlayerBusy(p.name(), claimedMatchKey, claimNowMs, BUSY_MARKER_TTL_MS)) {
+                            throw new CapacityExceededException("Player is currently busy in another match: " + p.name());
+                        }
+                        claimedBusyPlayers.add(p.name());
+                    }
                     String normalizedUrl = validateAndNormalizeBotUrl(p.url());
                     playerNames.add(p.name());
                     playerUrls.add(normalizedUrl);
@@ -363,7 +397,7 @@ public final class DirectMatchHost {
             int playClock = clamp(req.playClock(), MIN_CLOCK_SECONDS, MAX_PLAY_CLOCK_SECONDS);
             String gameSlug = extractGameSlug(normalizedGameUrl);
             String matchId = "tiltyard." + gameSlug + "." + System.currentTimeMillis() + "." + CryptoTokens.generateToken(16).substring(0, 8);
-            String matchKey = CryptoTokens.generateToken(16);
+            String matchKey = claimedMatchKey;
 
             Match match = new Match(
                 matchId,
@@ -398,12 +432,19 @@ public final class DirectMatchHost {
                 playerUrls,
                 isHuman,
                 isRandom,
-                seatTokens
+                seatTokens,
+                new HashSet<>(claimedBusyPlayers)
             );
             fillAutomaticMovesLocked(active);
             activeMatches.put(matchKey, active);
+            matchRegistered = true;
         } finally {
             gdlPoolLock.readLock().unlock();
+            if (!matchRegistered && distStore != null) {
+                for (String claimed : claimedBusyPlayers) {
+                    distStore.clearPlayerBusy(claimed, claimedMatchKey);
+                }
+            }
         }
 
         String matchKey = active.matchKey;
@@ -1218,6 +1259,12 @@ public final class DirectMatchHost {
                 if (archived != null) {
                     finishedSnapshots.put(active.matchKey, archived);
                     activeMatches.remove(active.matchKey, active);
+                    TiltyardStore distStore = this.busyStore;
+                    if (distStore != null) {
+                        for (String name : active.registeredBusyPlayers) {
+                            distStore.clearPlayerBusy(name, active.matchKey);
+                        }
+                    }
                     evictOldFinishedSnapshots();
                     maybeDrainGdlPool();
                 }
@@ -1439,6 +1486,15 @@ public final class DirectMatchHost {
                 Thread.currentThread().interrupt();
             }
             LOG.warn("Graceful shutdown timed out or interrupted: {}", e.getMessage());
+        } finally {
+            TiltyardStore distStore = this.busyStore;
+            if (distStore != null) {
+                for (ActiveMatch active : toAbort) {
+                    for (String name : active.registeredBusyPlayers) {
+                        distStore.clearPlayerBusy(name, active.matchKey);
+                    }
+                }
+            }
         }
     }
 

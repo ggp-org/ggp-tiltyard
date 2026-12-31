@@ -199,6 +199,7 @@
   background: var(--ggp-surface);
 }
 
+.ty-subnav-link[aria-selected="true"],
 .ty-subnav-link[aria-current="page"] {
   color: var(--ggp-accent);
   background: var(--ggp-accent-soft);

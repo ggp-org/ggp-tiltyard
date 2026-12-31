@@ -13,6 +13,48 @@ public interface TiltyardStore {
 
     void savePlayer(PlayerRecord record);
 
+    /**
+     * Atomically inserts a new player record only if no player with the same name exists.
+     */
+    default boolean createPlayerIfAbsent(PlayerRecord record) {
+        synchronized (this) {
+            if (getPlayer(record.name()).isPresent()) {
+                return false;
+            }
+            savePlayer(record);
+            return true;
+        }
+    }
+
+    /**
+     * Atomically reads the latest player record, applies {@code mutator}, and saves if non-null.
+     */
+    default Optional<PlayerRecord> updatePlayer(String name, java.util.function.UnaryOperator<PlayerRecord> mutator) {
+        synchronized (this) {
+            Optional<PlayerRecord> existing = getPlayer(name);
+            if (existing.isEmpty()) {
+                return Optional.empty();
+            }
+            PlayerRecord updated = mutator.apply(existing.get());
+            if (updated == null) {
+                return existing;
+            }
+            savePlayer(updated);
+            return Optional.of(updated);
+        }
+    }
+
+    default java.util.Set<String> listBusyPlayerNames(long nowMs) {
+        return java.util.Set.of();
+    }
+
+    default boolean tryMarkPlayerBusy(String playerName, String matchKey, long nowMs, long ttlMs) {
+        return true;
+    }
+
+    default void clearPlayerBusy(String playerName, String matchKey) {
+    }
+
     List<TournamentRecord> listTournaments();
 
     Optional<TournamentRecord> getTournament(String tournamentKey);

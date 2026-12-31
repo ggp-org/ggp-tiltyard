@@ -87,6 +87,9 @@ public final class TiltyardServer {
     private final BugReportService bugReportService;
     private final Path staticRoot;
 
+    private static final int MAX_CONCURRENT_ADHOC_MATCHES_PER_IP = 3;
+    private final java.util.concurrent.ConcurrentHashMap<String, String> activeAdHocMatchesByKey =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private volatile String cachedGamesMetadata = null;
     private volatile Instant gamesMetadataExpiry = Instant.EPOCH;
 
@@ -668,7 +671,42 @@ public final class TiltyardServer {
                 Set.copyOf(ownerLocalIds),
                 lastActiveAt
             );
-            store.savePlayer(updated);
+            final PlayerRecord finalUpdated = updated;
+            if (isNewPlayer) {
+                if (!store.createPlayerIfAbsent(finalUpdated)) {
+                    ctx.status(409).contentType("application/json; charset=utf-8")
+                        .result("{\"error\":\"Player name was just claimed by another user.\"}");
+                    return;
+                }
+            } else {
+                Optional<PlayerRecord> merged = store.updatePlayer(name, cur -> new PlayerRecord(
+                    cur.name(),
+                    finalUpdated.url(),
+                    finalUpdated.enabled(),
+                    finalUpdated.pingable(),
+                    finalUpdated.registeredForTourney(),
+                    finalUpdated.gdlVersion(),
+                    finalUpdated.visibleEmail(),
+                    finalUpdated.visibleWebsite(),
+                    finalUpdated.exponentUrl(),
+                    finalUpdated.exponentVizUrl(),
+                    finalUpdated.countryCode(),
+                    finalUpdated.infoStatus(),
+                    finalUpdated.infoError(),
+                    finalUpdated.infoFull(),
+                    0,
+                    0,
+                    cur.imageLargeUrl(),
+                    cur.imageThumbUrl(),
+                    cur.avatarObjectKey(),
+                    finalUpdated.ownerEmails(),
+                    finalUpdated.ownerLocalIds(),
+                    Math.max(cur.lastActiveAt(), finalUpdated.lastActiveAt())
+                ));
+                if (merged.isEmpty()) {
+                    store.createPlayerIfAbsent(finalUpdated);
+                }
+            }
             ctx.contentType("application/json; charset=utf-8")
                 .result(playerToJson(updated, updated.isPersonallyOwnedBy(user.uid(), user.email(), user.emailVerified()), true).toString());
         } catch (SsrfSafeHttpClient.SsrfBlockedException e) {
@@ -1262,6 +1300,17 @@ public final class TiltyardServer {
         applyApiHeaders(ctx, true);
         if (!checkRateLimit(ctx, writeLimiter)) return;
         try {
+            String clientIp = RateLimiter.normalizeKey(RateLimiter.extractClientIp(
+                ctx.header("X-Forwarded-For"), ctx.req().getRemoteAddr(), config.trustedProxyHops()
+            ));
+            activeAdHocMatchesByKey.entrySet().removeIf(e -> !matchHost.isMatchActive(e.getKey()));
+            long ipActiveCount = activeAdHocMatchesByKey.values().stream().filter(clientIp::equals).count();
+            if (ipActiveCount >= MAX_CONCURRENT_ADHOC_MATCHES_PER_IP) {
+                ctx.status(429).contentType("application/json; charset=utf-8")
+                    .result("{\"error\":\"Too many concurrent matches from this IP (max " + MAX_CONCURRENT_ADHOC_MATCHES_PER_IP + ").\"}");
+                return;
+            }
+
             JsonNode body = MAPPER.readTree(ctx.body());
             String gameUrl = body.path("gameURL").asText("");
             JsonNode codesNode = body.path("playerCodes");
@@ -1282,6 +1331,7 @@ public final class TiltyardServer {
                 new DirectMatchHost.StartMatchRequest(gameUrl, playerCodes, previewClock, startClock, playClock, "tiltyard_requested"),
                 store.listPlayers()
             );
+            activeAdHocMatchesByKey.put(started.matchKey(), clientIp);
 
             ObjectNode resp = MAPPER.createObjectNode();
             resp.put("matchKey", started.matchKey());
@@ -1777,6 +1827,7 @@ public final class TiltyardServer {
         );
         SseBroadcaster sseBroadcaster = new SseBroadcaster();
         DirectMatchHost matchHost = new DirectMatchHost(config, keyProvider, httpClient, sseBroadcaster);
+        matchHost.setBusyStore(store);
         FirebaseTokenVerifier firebaseVerifier = initFirebaseVerifier(config);
         OidcTokenVerifier oidcVerifier = config.oidcAudience().isBlank()
             ? null
