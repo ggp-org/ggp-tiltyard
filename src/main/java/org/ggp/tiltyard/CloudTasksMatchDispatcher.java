@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
 /**
@@ -32,6 +33,7 @@ public final class CloudTasksMatchDispatcher implements MatchTaskDispatcher {
     private final String workerBaseUrl;
     private final String oidcServiceAccountEmail;
     private final GoogleCredentials credentials;
+    private final ReentrantLock credentialsLock = new ReentrantLock();
     private final HttpClient httpClient;
 
     public CloudTasksMatchDispatcher(TiltyardConfig config) throws IOException {
@@ -151,12 +153,15 @@ public final class CloudTasksMatchDispatcher implements MatchTaskDispatcher {
     }
 
     private String getAccessToken() throws IOException {
-        synchronized (credentials) {
+        credentialsLock.lock();
+        try {
             credentials.refreshIfExpired();
             if (credentials.getAccessToken() == null || credentials.getAccessToken().getTokenValue() == null) {
                 throw new IOException("No access token available from Application Default Credentials");
             }
             return credentials.getAccessToken().getTokenValue();
+        } finally {
+            credentialsLock.unlock();
         }
     }
 

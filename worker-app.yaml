@@ -2,7 +2,7 @@ service: worker
 runtime: java21
 instance_class: F1
 service_account: 559907751382-compute@developer.gserviceaccount.com
-entrypoint: java -Djava.awt.headless=true -Xmx176m -XX:MaxMetaspaceSize=96m -XX:ReservedCodeCacheSize=24m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -cp app.jar:libs/* org.ggp.tiltyard.TiltyardServer
+entrypoint: java -Djava.awt.headless=true -Djdk.virtualThreadScheduler.parallelism=4 -Xmx176m -XX:MaxMetaspaceSize=96m -XX:ReservedCodeCacheSize=24m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -cp app.jar:libs/* org.ggp.tiltyard.TiltyardServer
 automatic_scaling:
   min_instances: 0
   max_instances: 2

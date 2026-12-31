@@ -6,6 +6,7 @@ import com.google.cloud.datastore.Key;
 import com.google.cloud.secretmanager.v1.AccessSecretVersionResponse;
 import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import org.ggp.base.util.crypto.BaseCryptography.EncodedKeyPair;
 import org.ggp.base.util.crypto.BaseHashing;
 import org.ggp.cloud.datastore.DatastoreClients;
@@ -28,6 +29,7 @@ public final class SigningKeyProvider {
     private final String secretName;
     private final Datastore datastore;
     private final boolean allowFallback;
+    private final ReentrantLock loadLock = new ReentrantLock();
 
     public SigningKeyProvider(String secretName, Datastore datastore, boolean allowFallback) {
         this.secretName = secretName;
@@ -43,24 +45,33 @@ public final class SigningKeyProvider {
         return provider;
     }
 
-    public synchronized Optional<EncodedKeyPair> getKeyPair() {
-        if (cachedPair != null) {
-            return Optional.of(cachedPair);
+    public Optional<EncodedKeyPair> getKeyPair() {
+        EncodedKeyPair existing = cachedPair;
+        if (existing != null) {
+            return Optional.of(existing);
         }
-        Optional<EncodedKeyPair> fromSecret = loadFromSecretManager();
-        if (fromSecret.isPresent()) {
-            storeCached(fromSecret.get(), "secret-manager");
-            return fromSecret;
-        }
-        if (allowFallback && datastore != null) {
-            Optional<EncodedKeyPair> fromDatastore = loadFromDatastore();
-            if (fromDatastore.isPresent()) {
-                storeCached(fromDatastore.get(), "datastore-fallback");
-                LOG.warn("Using legacy Datastore signing key fallback; migrate to Secret Manager.");
-                return fromDatastore;
+        loadLock.lock();
+        try {
+            if (cachedPair != null) {
+                return Optional.of(cachedPair);
             }
+            Optional<EncodedKeyPair> fromSecret = loadFromSecretManager();
+            if (fromSecret.isPresent()) {
+                storeCached(fromSecret.get(), "secret-manager");
+                return fromSecret;
+            }
+            if (allowFallback && datastore != null) {
+                Optional<EncodedKeyPair> fromDatastore = loadFromDatastore();
+                if (fromDatastore.isPresent()) {
+                    storeCached(fromDatastore.get(), "datastore-fallback");
+                    LOG.warn("Using legacy Datastore signing key fallback; migrate to Secret Manager.");
+                    return fromDatastore;
+                }
+            }
+            return Optional.empty();
+        } finally {
+            loadLock.unlock();
         }
-        return Optional.empty();
     }
 
     public String getSource() {

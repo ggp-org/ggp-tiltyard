@@ -26,6 +26,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import org.ggp.base.server.request.RequestBuilder;
@@ -207,7 +208,7 @@ public final class DirectMatchHost {
         final Map<Integer, String> seatTokens; // secret 256-bit capability tokens
         final Set<String> registeredBusyPlayers;
         final String spectatorAuthToken; // stable per-match token required by matches.ggp.org updates
-        final Object publishLock = new Object();
+        final ReentrantLock publishLock = new ReentrantLock();
         final String[] pendingMoves;
         final String[] pendingErrors;
         final int[] legalMoveCounts;
@@ -1571,8 +1572,7 @@ public final class DirectMatchHost {
         synchronized (active) {
             shouldPublish = forceImmediate
                 || intervalMs <= 0L
-                || active.spectatorMatchKey == null
-                || active.spectatorMatchKey.isEmpty()
+                || active.lastMidMatchPublishAtMs == 0L
                 || (now - active.lastMidMatchPublishAtMs) >= intervalMs;
             if (shouldPublish) {
                 active.lastMidMatchPublishAtMs = now;
@@ -1597,11 +1597,15 @@ public final class DirectMatchHost {
         if (base == null || base.isBlank()) {
             return;
         }
-        synchronized (active.publishLock) {
+        active.publishLock.lock();
+        try {
             try {
                 String payload;
                 boolean payloadTerminal;
                 synchronized (active) {
+                    if (active.finalPublished) {
+                        return;
+                    }
                     payload = active.match.toJSON();
                     payloadTerminal = active.match.isCompleted() || active.aborted;
                 }
@@ -1668,6 +1672,8 @@ public final class DirectMatchHost {
                 }
                 LOG.warn("Spectator publish failed for {}: {}", active.matchId, e.getMessage());
             }
+        } finally {
+            active.publishLock.unlock();
         }
     }
 

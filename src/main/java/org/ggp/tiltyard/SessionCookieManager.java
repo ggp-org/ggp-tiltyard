@@ -11,6 +11,7 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.slf4j.Logger;
@@ -41,6 +42,7 @@ public final class SessionCookieManager {
     private final String sessionSecretName;
     private final byte[] explicitSecretBytes;
     private final byte[] fallbackRandomKey;
+    private final ReentrantLock keyLoadLock = new ReentrantLock();
     private volatile byte[] cachedHmacKey;
     private volatile String cachedKeySource = "none";
 
@@ -270,7 +272,8 @@ public final class SessionCookieManager {
         if (existing != null) {
             return existing;
         }
-        synchronized (this) {
+        keyLoadLock.lock();
+        try {
             if (cachedHmacKey != null) {
                 return cachedHmacKey;
             }
@@ -296,6 +299,8 @@ public final class SessionCookieManager {
             cachedHmacKey = hmacSha256(ikm, DOMAIN_SEPARATION_LABEL);
             cachedKeySource = source;
             return cachedHmacKey;
+        } finally {
+            keyLoadLock.unlock();
         }
     }
 

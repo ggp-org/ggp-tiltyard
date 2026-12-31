@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,6 +72,7 @@ public final class GitHubAppTokenProvider implements BugReportService.GitHubToke
     private final String apiBaseUrl;
     private final Clock clock;
     private final HttpClient httpClient;
+    private final ReentrantLock lock = new ReentrantLock();
 
     private volatile String cachedRawSecret = null;
     private volatile ParsedCredential cachedCredential = null;
@@ -123,7 +125,8 @@ public final class GitHubAppTokenProvider implements BugReportService.GitHubToke
         if (now.isBefore(secretCacheExpiry)) {
             return Optional.ofNullable(cachedCredential);
         }
-        synchronized (this) {
+        lock.lock();
+        try {
             now = clock.instant();
             if (now.isBefore(secretCacheExpiry)) {
                 return Optional.ofNullable(cachedCredential);
@@ -165,6 +168,8 @@ public final class GitHubAppTokenProvider implements BugReportService.GitHubToke
             cachedCredential = parsed;
             secretCacheExpiry = now.plus(SECRET_PRESENT_TTL);
             return Optional.of(parsed);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -180,7 +185,8 @@ public final class GitHubAppTokenProvider implements BugReportService.GitHubToke
         if (existing != null && now.isBefore(installationTokenExpiry)) {
             return existing;
         }
-        synchronized (this) {
+        lock.lock();
+        try {
             now = clock.instant();
             if (cachedInstallationToken != null && now.isBefore(installationTokenExpiry)) {
                 return cachedInstallationToken;
@@ -232,6 +238,8 @@ public final class GitHubAppTokenProvider implements BugReportService.GitHubToke
             cachedInstallationToken = token;
             installationTokenExpiry = expiry;
             return token;
+        } finally {
+            lock.unlock();
         }
     }
 
