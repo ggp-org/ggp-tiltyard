@@ -78,6 +78,11 @@ public final class TiltyardScheduler {
         return t;
     });
     private final ReentrantLock roundLock = new ReentrantLock();
+    private volatile MatchTaskDispatcher taskDispatcher;
+
+    public void setTaskDispatcher(MatchTaskDispatcher taskDispatcher) {
+        this.taskDispatcher = taskDispatcher;
+    }
 
     public record PingOutcome(
         PlayerRecord updated,
@@ -370,7 +375,7 @@ public final class TiltyardScheduler {
     ) {}
 
     private StartPhaseResult runSchedulingStartPhase(java.util.concurrent.atomic.AtomicBoolean leaseLost) {
-        List<PlayerRecord> allPlayers = store.listPlayers();
+        List<PlayerRecord> allPlayers = store.listEnabledPlayers();
         long now = System.currentTimeMillis();
         Set<String> busyPlayers = new HashSet<>(matchHost.busyPlayerNames());
         busyPlayers.addAll(store.listBusyPlayerNames(now));
@@ -443,6 +448,13 @@ public final class TiltyardScheduler {
                 false, false, pingedCount, activeCount, 0, matchHost.activeMatchCount(), List.of()
             ), pingedCount, activeCount, 0, List.of());
         }
+        if (available.size() == 1 && !busyPlayers.isEmpty()) {
+            return new StartPhaseResult(new RoundResult(
+                "idle",
+                "Waiting for busy players to finish before pairing remaining available player.",
+                false, false, pingedCount, activeCount, available.size(), matchHost.activeMatchCount(), List.of()
+            ), pingedCount, activeCount, available.size(), List.of());
+        }
 
         Optional<JsonNode> metadataOpt = gamesMetadataSupplier.get();
         if (metadataOpt.isEmpty() || !metadataOpt.get().isObject()) {
@@ -454,12 +466,14 @@ public final class TiltyardScheduler {
         }
         JsonNode metadata = metadataOpt.get();
 
-        // 2. Schedule up to MAX_MATCHES_PER_ROUND concurrent matches with distinct available players
+        // 2. Schedule up to maxMatchesPerRound concurrent matches with distinct available players
+        int maxMatches = Math.max(1, config.maxMatchesPerRound());
+        MatchTaskDispatcher dispatcher = this.taskDispatcher;
         Collections.shuffle(available, random);
         List<PlayerRecord> remaining = new ArrayList<>(available);
         List<StartedMatchHandle> started = new ArrayList<>();
 
-        for (int roundIdx = 0; roundIdx < MAX_MATCHES_PER_ROUND && !remaining.isEmpty(); roundIdx++) {
+        for (int roundIdx = 0; roundIdx < maxMatches && !remaining.isEmpty(); roundIdx++) {
             if (leaseLost.get()) {
                 LOG.warn("Aborting remaining match starts because scheduling lease was lost.");
                 break;
@@ -494,22 +508,64 @@ public final class TiltyardScheduler {
                 shuffledNames.add(playerNames.get(idx));
             }
 
-            try {
-                DirectMatchHost.StartMatchResult res = matchHost.startMatch(
-                    new DirectMatchHost.StartMatchRequest(
+            if (dispatcher != null) {
+                String matchKey = CryptoTokens.generateToken(16);
+                long claimNowMs = System.currentTimeMillis();
+                List<String> claimed = new ArrayList<>();
+                boolean allClaimed = true;
+                for (String code : shuffledCodes) {
+                    if (code.startsWith("tiltyard://")) {
+                        String pName = code.substring("tiltyard://".length());
+                        if (!store.tryMarkPlayerBusy(pName, matchKey, claimNowMs, DirectMatchHost.BUSY_MARKER_TTL_MS)) {
+                            allClaimed = false;
+                            break;
+                        }
+                        claimed.add(pName);
+                    }
+                }
+                if (!allClaimed) {
+                    for (String pName : claimed) {
+                        store.clearPlayerBusy(pName, matchKey);
+                    }
+                    LOG.warn("Skipping match dispatch on {} because one or more players became busy.", game.gameKey());
+                    continue;
+                }
+                try {
+                    dispatcher.enqueueMatchRun(new MatchTaskDispatcher.MatchRunTask(
+                        matchKey,
                         game.gameUrl(),
-                        shuffledCodes,
+                        List.copyOf(shuffledCodes),
                         -1,
                         DEFAULT_START_CLOCK_SECONDS,
                         DEFAULT_PLAY_CLOCK_SECONDS,
                         REGULAR_TOURNAMENT_NAME
-                    ),
-                    updatedPlayers
-                );
-                started.add(new StartedMatchHandle(res.matchKey(), res.matchId(), game.gameKey(), game.gameUrl(), shuffledNames));
-                LOG.info("Scheduled match {} ({}) with players {}", res.matchId(), game.gameKey(), shuffledNames);
-            } catch (Exception e) {
-                LOG.warn("Failed starting scheduled match on {}: {}", game.gameKey(), e.getMessage());
+                    ));
+                    started.add(new StartedMatchHandle(matchKey, matchKey, game.gameKey(), game.gameUrl(), shuffledNames));
+                    LOG.info("Dispatched scheduled match task {} ({}) with players {}", matchKey, game.gameKey(), shuffledNames);
+                } catch (Exception e) {
+                    for (String pName : claimed) {
+                        store.clearPlayerBusy(pName, matchKey);
+                    }
+                    LOG.warn("Failed dispatching scheduled match task on {}: {}", game.gameKey(), e.getMessage());
+                }
+            } else {
+                try {
+                    DirectMatchHost.StartMatchResult res = matchHost.startMatch(
+                        new DirectMatchHost.StartMatchRequest(
+                            game.gameUrl(),
+                            shuffledCodes,
+                            -1,
+                            DEFAULT_START_CLOCK_SECONDS,
+                            DEFAULT_PLAY_CLOCK_SECONDS,
+                            REGULAR_TOURNAMENT_NAME
+                        ),
+                        updatedPlayers
+                    );
+                    started.add(new StartedMatchHandle(res.matchKey(), res.matchId(), game.gameKey(), game.gameUrl(), shuffledNames));
+                    LOG.info("Scheduled match {} ({}) with players {}", res.matchId(), game.gameKey(), shuffledNames);
+                } catch (Exception e) {
+                    LOG.warn("Failed starting scheduled match on {}: {}", game.gameKey(), e.getMessage());
+                }
             }
         }
 
@@ -530,9 +586,10 @@ public final class TiltyardScheduler {
         int activeCount = phase.activeCount();
         int availableCount = phase.availableCount();
 
+        boolean dispatchedAsync = taskDispatcher != null;
         // 3. Optionally wait for started matches to finish & publish (keeps Cloud Run CPU active!)
         List<ScheduledMatchSummary> summaries;
-        if (awaitCompletion) {
+        if (awaitCompletion && !dispatchedAsync) {
             Duration timeout = maxMatchDuration == null ? DEFAULT_AWAIT_MATCH_DURATION : maxMatchDuration;
             List<CompletableFuture<ScheduledMatchSummary>> waitFutures = started.stream()
                 .map(h -> CompletableFuture.supplyAsync(() -> {
@@ -556,13 +613,21 @@ public final class TiltyardScheduler {
                 .toList();
         }
 
-        long completedCount = summaries.stream().filter(ScheduledMatchSummary::completed).count();
-        String msg = awaitCompletion
-            ? "Scheduled " + summaries.size() + " match(es) (" + completedCount + " completed); pinged " + pingedCount + " players."
-            : "Started " + summaries.size() + " scheduled match(es); pinged " + pingedCount + " players.";
+        String status;
+        String msg;
+        if (dispatchedAsync) {
+            status = "dispatched";
+            msg = "Dispatched " + summaries.size() + " scheduled match task(s); pinged " + pingedCount + " players.";
+        } else {
+            status = "scheduled";
+            long completedCount = summaries.stream().filter(ScheduledMatchSummary::completed).count();
+            msg = awaitCompletion
+                ? "Scheduled " + summaries.size() + " match(es) (" + completedCount + " completed); pinged " + pingedCount + " players."
+                : "Started " + summaries.size() + " scheduled match(es); pinged " + pingedCount + " players.";
+        }
 
         return new RoundResult(
-            "scheduled", msg, false, false, pingedCount, activeCount, availableCount, matchHost.activeMatchCount(), summaries
+            status, msg, false, false, pingedCount, activeCount, availableCount, matchHost.activeMatchCount(), summaries
         );
     }
 

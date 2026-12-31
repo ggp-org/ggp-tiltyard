@@ -85,6 +85,7 @@ public final class TiltyardServer {
     private final RateLimiter bugReportLimiter;
     private final SessionCookieManager sessionCookies;
     private final BugReportService bugReportService;
+    private final MatchTaskDispatcher taskDispatcher;
     private final Path staticRoot;
 
     private static final int MAX_CONCURRENT_ADHOC_MATCHES_PER_IP = 3;
@@ -167,7 +168,8 @@ public final class TiltyardServer {
             sseBroadcaster,
             matchHost,
             authHeaderVerifier,
-            oidcVerifier
+            oidcVerifier,
+            null
         );
     }
 
@@ -185,6 +187,27 @@ public final class TiltyardServer {
         Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier,
         OidcTokenVerifier oidcVerifier
     ) {
+        this(
+            config, store, keyProvider, avatarStorage, bugScreenshotStorage, customBugReportService,
+            httpClient, pingHttpClient, sseBroadcaster, matchHost, authHeaderVerifier, oidcVerifier, null
+        );
+    }
+
+    public TiltyardServer(
+        TiltyardConfig config,
+        TiltyardStore store,
+        SigningKeyProvider keyProvider,
+        AvatarStorage avatarStorage,
+        AvatarStorage bugScreenshotStorage,
+        BugReportService customBugReportService,
+        SsrfSafeHttpClient httpClient,
+        SsrfSafeHttpClient pingHttpClient,
+        SseBroadcaster sseBroadcaster,
+        DirectMatchHost matchHost,
+        Function<String, Optional<FirebaseTokenVerifier.VerifiedUser>> authHeaderVerifier,
+        OidcTokenVerifier oidcVerifier,
+        MatchTaskDispatcher taskDispatcher
+    ) {
         this.config = config;
         this.store = store;
         this.keyProvider = keyProvider;
@@ -194,20 +217,26 @@ public final class TiltyardServer {
         this.matchHost = matchHost;
         this.authHeaderVerifier = authHeaderVerifier;
         this.oidcVerifier = oidcVerifier;
+        this.taskDispatcher = taskDispatcher;
         this.readLimiter = new RateLimiter(config.readRateLimitPerMinute(), Duration.ofMinutes(1));
         this.writeLimiter = new RateLimiter(config.writeRateLimitPerMinute(), Duration.ofMinutes(1));
         this.bugChallengeLimiter = new RateLimiter(30, Duration.ofMinutes(1));
         this.bugReportLimiter = new RateLimiter(5, Duration.ofMinutes(15));
-        this.sessionCookies = new SessionCookieManager(config.sessionSecretName());
-        this.bugReportService = customBugReportService != null
-            ? customBugReportService
-            : new BugReportService(
-                bugScreenshotStorage,
-                store,
-                () -> this.sessionCookies.deriveSubkey("ggp-bug-report-challenge-v1"),
-                config.githubBugPatSecretName(),
-                BugReportService.DEFAULT_PUBLIC_BASE_URL
-            );
+        if (config.isWorkerMode()) {
+            this.sessionCookies = null;
+            this.bugReportService = null;
+        } else {
+            this.sessionCookies = new SessionCookieManager(config.sessionSecretName());
+            this.bugReportService = customBugReportService != null
+                ? customBugReportService
+                : new BugReportService(
+                    bugScreenshotStorage,
+                    store,
+                    () -> this.sessionCookies.deriveSubkey("ggp-bug-report-challenge-v1"),
+                    config.githubBugPatSecretName(),
+                    BugReportService.DEFAULT_PUBLIC_BASE_URL
+                );
+        }
         this.staticRoot = Path.of(config.staticDir()).toAbsolutePath().normalize();
         this.scheduler = new TiltyardScheduler(
             config,
@@ -216,6 +245,10 @@ public final class TiltyardServer {
             pingHttpClient != null ? pingHttpClient : httpClient,
             this::loadGamesMetadataJson
         );
+        if (taskDispatcher != null) {
+            this.matchHost.setTaskDispatcher(taskDispatcher);
+            this.scheduler.setTaskDispatcher(taskDispatcher);
+        }
         this.matchHost.setCompletionListener(this.scheduler::handleMatchOutcome);
     }
 
@@ -235,18 +268,42 @@ public final class TiltyardServer {
 
         app.get("/health", ctx -> {
             applyApiHeaders(ctx, false);
-            TiltyardStore.SchedulerState scheduler = store.getSchedulerState();
+            TiltyardStore.SchedulerState schedulerState = store.getSchedulerState();
             ObjectNode out = MAPPER.createObjectNode();
             out.put("status", "ok");
             out.put("service", "ggp-tiltyard");
+            out.put("serviceMode", config.isWorkerMode() ? "worker" : "web");
             out.put("signingKeySource", keyProvider.getSource());
-            out.put("sessionKeySource", sessionCookies.getKeySource());
+            out.put("sessionKeySource", sessionCookies == null ? "disabled" : sessionCookies.getKeySource());
             out.put("hostId", keyProvider.getHostId());
-            out.put("schedulerDrained", scheduler.isDrained());
-            out.put("schedulerDrainedExceptTournament", scheduler.isDrainedExceptTournament());
+            out.put("schedulerDrained", schedulerState.isDrained());
+            out.put("schedulerDrainedExceptTournament", schedulerState.isDrainedExceptTournament());
             out.put("activeMatches", matchHost.activeMatchCount());
             ctx.contentType("application/json; charset=utf-8").result(out.toString());
         });
+
+        app.get("/_ah/warmup", ctx -> {
+            applyApiHeaders(ctx, false);
+            ctx.contentType("application/json; charset=utf-8").result("{\"status\":\"warm\"}");
+        });
+
+        app.post("/cron/scheduling_round", this::handleCronSchedulingRound);
+        app.post("/internal/matches/run", this::handleInternalRunMatch);
+        app.post("/internal/matches/continue", this::handleInternalContinueMatch);
+
+        if (config.isWorkerMode()) {
+            app.get("/*", ctx -> {
+                applyApiHeaders(ctx, false);
+                ctx.status(404).contentType("application/json; charset=utf-8").result("{\"error\":\"Not found\"}");
+            });
+            app.exception(Exception.class, (e, ctx) -> {
+                LOG.error("Unhandled error on {}", ctx.path(), e);
+                applyApiHeaders(ctx, false);
+                ctx.status(500).contentType("application/json; charset=utf-8")
+                    .result("{\"error\":\"Internal server error\"}");
+            });
+            return app;
+        }
 
         // Public web identity client config (safe public parameters only) & cross-subdomain SSO session
         app.get("/api/auth/config", this::handleAuthConfig);
@@ -305,7 +362,6 @@ public final class TiltyardServer {
         app.get("/api/admin/summary", this::handleAdminSummary);
         app.post("/api/admin/scheduler", this::handleUpdateScheduler);
         app.post("/api/admin/scheduler/run", this::handleAdminRunScheduler);
-        app.post("/cron/scheduling_round", this::handleCronSchedulingRound);
 
         // Static React SPA & client-side routes fallback
         app.get("/*", this::handleStaticOrSpa);
@@ -1413,8 +1469,16 @@ public final class TiltyardServer {
             JsonNode body = MAPPER.readTree(ctx.body());
             boolean isDrained = body.path("isDrained").asBoolean(true);
             boolean isDrainedExcept = body.path("isDrainedExceptTournament").asBoolean(false);
+            TiltyardStore.SchedulerState prev = store.getSchedulerState();
             TiltyardStore.SchedulerState next = new TiltyardStore.SchedulerState(isDrained, isDrainedExcept);
             store.saveSchedulerState(next);
+            if (prev.isDrained() && !next.isDrained() && taskDispatcher != null) {
+                try {
+                    taskDispatcher.scheduleNextRound(Duration.ofSeconds(2));
+                } catch (Exception e) {
+                    LOG.warn("Failed scheduling immediate round after unpause: {}", e.getMessage());
+                }
+            }
             ObjectNode out = MAPPER.createObjectNode();
             out.put("isDrained", next.isDrained());
             out.put("isDrainedExceptTournament", next.isDrainedExceptTournament());
@@ -1477,24 +1541,105 @@ public final class TiltyardServer {
                 await = false;
             }
         }
+        if (taskDispatcher != null) {
+            await = false;
+        }
         TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(await, TiltyardScheduler.DEFAULT_AWAIT_MATCH_DURATION);
         ctx.contentType("application/json; charset=utf-8").result(result.toJson().toString());
     }
 
-    private void handleCronSchedulingRound(Context ctx) {
-        applyApiHeaders(ctx, false);
+    private boolean requireOidc(Context ctx) {
         if (oidcVerifier == null) {
             ctx.status(403).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"OIDC verification not configured\"}");
-            return;
+            return false;
         }
         if (oidcVerifier.verifyAuthorizationHeader(ctx.header("Authorization")).isEmpty()) {
             ctx.status(401).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"Unauthorized\"}");
-            return;
+            return false;
         }
-        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(true, TiltyardScheduler.DEFAULT_AWAIT_MATCH_DURATION);
+        return true;
+    }
+
+    private void handleCronSchedulingRound(Context ctx) {
+        applyApiHeaders(ctx, false);
+        if (!requireOidc(ctx)) return;
+        boolean await = taskDispatcher == null;
+        TiltyardScheduler.RoundResult result = scheduler.runSchedulingRound(await, TiltyardScheduler.DEFAULT_AWAIT_MATCH_DURATION);
         ctx.contentType("application/json; charset=utf-8").result(result.toJson().toString());
+    }
+
+    private void handleInternalRunMatch(Context ctx) {
+        applyApiHeaders(ctx, false);
+        if (!requireOidc(ctx)) return;
+        try {
+            MatchTaskDispatcher.MatchRunTask task = MAPPER.readValue(ctx.body(), MatchTaskDispatcher.MatchRunTask.class);
+            if (task == null || task.matchKey() == null || task.matchKey().isBlank() || task.playerCodes() == null) {
+                ctx.status(400).contentType("application/json; charset=utf-8")
+                    .result("{\"error\":\"Invalid match run task payload\"}");
+                return;
+            }
+            List<PlayerRecord> participating = new ArrayList<>();
+            Set<String> fetchedNames = new HashSet<>();
+            for (String code : task.playerCodes()) {
+                if (code != null && code.startsWith("tiltyard://")) {
+                    String name = code.substring("tiltyard://".length());
+                    if (fetchedNames.add(name)) {
+                        store.getPlayer(name).ifPresent(participating::add);
+                    }
+                }
+            }
+            DirectMatchHost.ChunkRunResult result = matchHost.runScheduledMatchChunk(
+                task,
+                participating,
+                Duration.ofSeconds(config.matchChunkSeconds())
+            );
+            ctx.status(200).contentType("application/json; charset=utf-8").result(result.toJson().toString());
+        } catch (DirectMatchHost.CapacityExceededException e) {
+            ctx.header("Retry-After", "5");
+            ctx.status(429).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
+        } catch (IllegalArgumentException e) {
+            ctx.status(400).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
+        } catch (Exception e) {
+            LOG.error("Failed executing scheduled match task", e);
+            ctx.status(500).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Match execution failed\"}");
+        }
+    }
+
+    private void handleInternalContinueMatch(Context ctx) {
+        applyApiHeaders(ctx, false);
+        if (!requireOidc(ctx)) return;
+        try {
+            JsonNode body = MAPPER.readTree(ctx.body());
+            String matchKey = body.path("matchKey").asText("").trim();
+            int seq = body.path("seq").asInt(-1);
+            if (matchKey.isEmpty() || seq < 0) {
+                ctx.status(400).contentType("application/json; charset=utf-8")
+                    .result("{\"error\":\"Invalid continuation payload\"}");
+                return;
+            }
+            DirectMatchHost.ChunkRunResult result = matchHost.continueScheduledMatchChunk(
+                matchKey,
+                seq,
+                Duration.ofSeconds(config.matchChunkSeconds())
+            );
+            ctx.status(200).contentType("application/json; charset=utf-8").result(result.toJson().toString());
+        } catch (DirectMatchHost.CapacityExceededException e) {
+            ctx.header("Retry-After", "5");
+            ctx.status(429).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
+        } catch (IllegalArgumentException e) {
+            ctx.status(400).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
+        } catch (Exception e) {
+            LOG.error("Failed continuing scheduled match task", e);
+            ctx.status(500).contentType("application/json; charset=utf-8")
+                .result("{\"error\":\"Match continuation failed\"}");
+        }
     }
 
     private void handleStaticOrSpa(Context ctx) {
@@ -1802,16 +1947,20 @@ public final class TiltyardServer {
             config.signingSecretName(), datastore, config.allowDatastoreKeyFallback()
         );
         AvatarStorage avatarStorage = null;
-        try {
-            avatarStorage = new AvatarStorage.GcsAvatarStorage(config.avatarsBucket());
-        } catch (Exception e) {
-            LOG.warn("GCS avatar storage disabled: {}", e.getClass().getSimpleName());
-        }
         AvatarStorage bugScreenshotStorage = null;
-        try {
-            bugScreenshotStorage = new AvatarStorage.GcsAvatarStorage(config.bugScreenshotsBucket());
-        } catch (Exception e) {
-            LOG.warn("GCS bug screenshot storage disabled: {}", e.getClass().getSimpleName());
+        FirebaseTokenVerifier firebaseVerifier = null;
+        if (!config.isWorkerMode()) {
+            try {
+                avatarStorage = new AvatarStorage.GcsAvatarStorage(config.avatarsBucket());
+            } catch (Exception e) {
+                LOG.warn("GCS avatar storage disabled: {}", e.getClass().getSimpleName());
+            }
+            try {
+                bugScreenshotStorage = new AvatarStorage.GcsAvatarStorage(config.bugScreenshotsBucket());
+            } catch (Exception e) {
+                LOG.warn("GCS bug screenshot storage disabled: {}", e.getClass().getSimpleName());
+            }
+            firebaseVerifier = initFirebaseVerifier(config);
         }
         SsrfSafeHttpClient httpClient = new SsrfSafeHttpClient(
             Duration.ofSeconds(5),
@@ -1828,10 +1977,20 @@ public final class TiltyardServer {
         SseBroadcaster sseBroadcaster = new SseBroadcaster();
         DirectMatchHost matchHost = new DirectMatchHost(config, keyProvider, httpClient, sseBroadcaster);
         matchHost.setBusyStore(store);
-        FirebaseTokenVerifier firebaseVerifier = initFirebaseVerifier(config);
         OidcTokenVerifier oidcVerifier = config.oidcAudience().isBlank()
             ? null
             : new OidcTokenVerifier(config.oidcAudience(), config.oidcAllowedEmails());
+
+        MatchTaskDispatcher taskDispatcher = null;
+        if (config.isCloudTasksConfigured()) {
+            try {
+                taskDispatcher = new CloudTasksMatchDispatcher(config);
+                LOG.info("Cloud Tasks dispatcher enabled (queue={}/{}, worker={})",
+                    config.tasksLocation(), config.tasksQueue(), config.workerBaseUrl());
+            } catch (Exception e) {
+                LOG.error("Cloud Tasks dispatcher disabled (init failed): {}", e.getMessage(), e);
+            }
+        }
 
         TiltyardServer server = new TiltyardServer(
             config,
@@ -1845,10 +2004,17 @@ public final class TiltyardServer {
             sseBroadcaster,
             matchHost,
             firebaseVerifier == null ? null : firebaseVerifier::verifyAuthorizationHeader,
-            oidcVerifier
+            oidcVerifier,
+            taskDispatcher
         );
-        LOG.info("Starting ggp-tiltyard on port {} (project={}, fallbackKey={})",
-            config.port(), config.projectId(), config.allowDatastoreKeyFallback());
+        LOG.info("Starting ggp-tiltyard on port {} (mode={}, project={}, fallbackKey={}, maxActive={}, chunkSec={}, publishIntervalMs={})",
+            config.port(),
+            config.isWorkerMode() ? "worker" : "web",
+            config.projectId(),
+            config.allowDatastoreKeyFallback(),
+            config.maxActiveMatches(),
+            config.matchChunkSeconds(),
+            config.midMatchPublishIntervalMs());
         Javalin app = server.createApp();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             LOG.info("Received shutdown signal; aborting active matches cleanly...");

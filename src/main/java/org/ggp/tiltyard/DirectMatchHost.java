@@ -59,10 +59,10 @@ import org.slf4j.LoggerFactory;
 public final class DirectMatchHost {
     private static final Logger LOG = LoggerFactory.getLogger(DirectMatchHost.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final int MAX_ACTIVE_MATCHES = 200;
     private static final int MAX_FINISHED_SNAPSHOTS = 100;
     private static final Duration FINISHED_SNAPSHOT_TTL = Duration.ofHours(1);
     private static final Duration DEFAULT_IDLE_MATCH_TIMEOUT = Duration.ofMinutes(30);
+    private static final long HANDED_OFF_TTL_MS = 30_000L;
     private static final int MATCHES_BETWEEN_POOL_DRAINS = 2;
     private static final int MAX_MATCH_STEPS = 400;
     private static final int MIN_CLOCK_SECONDS = 2;
@@ -75,6 +75,7 @@ public final class DirectMatchHost {
     private static final int MAX_ERROR_SNIPPET_CHARS = 120;
     public static final String GGP_CONTENT_TYPE = "text/acl";
     public static final Map<String, String> GGP_HEADERS = Map.of("Accept", "text/delim");
+    private static final String REGULAR_TOURNAMENT_NAME = "tiltyard_continuous";
 
     private record FinishedMatchRecord(
         ObjectNode snapshot,
@@ -83,11 +84,46 @@ public final class DirectMatchHost {
         Instant finishedAt
     ) {}
 
+    private record HandedOffMatch(ActiveMatch active, long handedOffAtMs) {}
+
+    public enum ChunkStatus {
+        COMPLETED,
+        ABORTED,
+        HANDED_OFF,
+        IDLE_WAITING,
+        ALREADY_HANDLED,
+        DUPLICATE,
+        ALREADY_FINISHED,
+        STALE,
+        NOT_FOUND
+    }
+
+    public record ChunkRunResult(
+        String status,
+        String matchKey,
+        String matchId,
+        int continuationSeq,
+        int step,
+        String spectatorMatchKey
+    ) {
+        public ObjectNode toJson() {
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("status", status);
+            out.put("matchKey", matchKey == null ? "" : matchKey);
+            out.put("matchId", matchId == null ? "" : matchId);
+            out.put("continuationSeq", continuationSeq);
+            out.put("step", step);
+            out.put("spectatorMatchKey", spectatorMatchKey == null ? "" : spectatorMatchKey);
+            return out;
+        }
+    }
+
     private final TiltyardConfig config;
     private final SigningKeyProvider keyProvider;
     private final SsrfSafeHttpClient httpClient;
     private final SseBroadcaster sseBroadcaster;
     private final Duration idleMatchTimeout;
+    private final int maxActiveMatches;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "tiltyard-match-reaper");
@@ -95,10 +131,12 @@ public final class DirectMatchHost {
         return t;
     });
     private final ConcurrentHashMap<String, ActiveMatch> activeMatches = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, HandedOffMatch> handedOffMatches = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, FinishedMatchRecord> finishedSnapshots = new ConcurrentHashMap<>();
     private final ReentrantReadWriteLock gdlPoolLock = new ReentrantReadWriteLock();
     private final AtomicInteger completedSinceDrain = new AtomicInteger();
     private volatile Consumer<MatchOutcome> completionListener;
+    private volatile MatchTaskDispatcher taskDispatcher;
 
     public record StartMatchRequest(
         String gameUrl,
@@ -179,8 +217,11 @@ public final class DirectMatchHost {
         boolean started;
         boolean aborted;
         boolean advancing;
+        boolean handedOff;
         boolean outcomeNotified;
+        int continuationSeq;
         volatile long lastActivityAtMs;
+        volatile long lastMidMatchPublishAtMs;
         volatile String spectatorMatchKey = "";
         volatile boolean finalPublished = false;
         volatile String lastPublishedError = "";
@@ -200,6 +241,32 @@ public final class DirectMatchHost {
             Map<Integer, String> seatTokens,
             Set<String> registeredBusyPlayers
         ) {
+            this(
+                matchKey, matchId, gameMetaUrl, game, machine, match, roleNames,
+                playerNames, playerUrls, isHuman, isRandom, seatTokens,
+                registeredBusyPlayers, null, 0, false, Instant.now()
+            );
+        }
+
+        ActiveMatch(
+            String matchKey,
+            String matchId,
+            String gameMetaUrl,
+            Game game,
+            StateMachine machine,
+            Match match,
+            List<String> roleNames,
+            List<String> playerNames,
+            List<String> playerUrls,
+            List<Boolean> isHuman,
+            List<Boolean> isRandom,
+            Map<Integer, String> seatTokens,
+            Set<String> registeredBusyPlayers,
+            String presetSpectatorAuthToken,
+            int initialContinuationSeq,
+            boolean initialStarted,
+            Instant createdAt
+        ) {
             this.matchKey = matchKey;
             this.matchId = matchId;
             this.gameMetaUrl = gameMetaUrl;
@@ -213,12 +280,16 @@ public final class DirectMatchHost {
             this.isRandom = isRandom;
             this.seatTokens = seatTokens;
             this.registeredBusyPlayers = registeredBusyPlayers == null ? Set.of() : Set.copyOf(registeredBusyPlayers);
-            this.spectatorAuthToken = CryptoTokens.generateToken(16);
+            this.spectatorAuthToken = (presetSpectatorAuthToken != null && !presetSpectatorAuthToken.isBlank())
+                ? presetSpectatorAuthToken
+                : CryptoTokens.generateToken(16);
             this.pendingMoves = new String[roleNames.size()];
             this.pendingErrors = new String[roleNames.size()];
             this.legalMoveCounts = new int[roleNames.size()];
-            this.createdAt = Instant.now();
-            this.lastActivityAtMs = this.createdAt.toEpochMilli();
+            this.continuationSeq = initialContinuationSeq;
+            this.started = initialStarted;
+            this.createdAt = createdAt == null ? Instant.now() : createdAt;
+            this.lastActivityAtMs = System.currentTimeMillis();
         }
 
         boolean hasComputerPlayers() {
@@ -265,12 +336,13 @@ public final class DirectMatchHost {
         this.httpClient = httpClient;
         this.sseBroadcaster = sseBroadcaster;
         this.idleMatchTimeout = idleMatchTimeout == null ? DEFAULT_IDLE_MATCH_TIMEOUT : idleMatchTimeout;
+        this.maxActiveMatches = Math.max(1, config.maxActiveMatches());
         if (!this.idleMatchTimeout.isZero() && !this.idleMatchTimeout.isNegative()) {
             this.reaper.scheduleAtFixedRate(this::reapIdleAndExpiredMatches, 5, 5, TimeUnit.MINUTES);
         }
     }
 
-    private static final long BUSY_MARKER_TTL_MS = 30L * 60L * 1000L;
+    static final long BUSY_MARKER_TTL_MS = 30L * 60L * 1000L;
     private volatile TiltyardStore busyStore;
 
     public void setCompletionListener(Consumer<MatchOutcome> completionListener) {
@@ -281,8 +353,16 @@ public final class DirectMatchHost {
         this.busyStore = busyStore;
     }
 
+    public void setTaskDispatcher(MatchTaskDispatcher taskDispatcher) {
+        this.taskDispatcher = taskDispatcher;
+    }
+
     public boolean isMatchActive(String matchKey) {
         return matchKey != null && activeMatches.containsKey(matchKey);
+    }
+
+    public boolean isMatchFinished(String matchKey) {
+        return matchKey != null && finishedSnapshots.containsKey(matchKey);
     }
 
     private final java.util.concurrent.atomic.AtomicInteger gamesLoading = new java.util.concurrent.atomic.AtomicInteger(0);
@@ -294,7 +374,7 @@ public final class DirectMatchHost {
 
     public StartMatchResult startMatch(StartMatchRequest req, List<PlayerRecord> registeredPlayers) throws Exception {
         reapIdleAndExpiredMatches();
-        if (activeMatches.size() >= MAX_ACTIVE_MATCHES) {
+        if (activeMatches.size() >= maxActiveMatches) {
             throw new CapacityExceededException("Server match capacity reached; please try again shortly.");
         }
 
@@ -309,6 +389,229 @@ public final class DirectMatchHost {
         }
     }
 
+    public ChunkRunResult runScheduledMatchChunk(
+        MatchTaskDispatcher.MatchRunTask task,
+        List<PlayerRecord> participatingPlayers,
+        Duration chunkBudget
+    ) throws Exception {
+        if (task == null || task.matchKey() == null || task.matchKey().isBlank()) {
+            throw new IllegalArgumentException("matchKey is required.");
+        }
+        reapIdleAndExpiredMatches();
+        String matchKey = task.matchKey();
+        if (isMatchActive(matchKey) || isMatchFinished(matchKey) || handedOffMatches.containsKey(matchKey)) {
+            return new ChunkRunResult("already_handled", matchKey, "", 0, 0, "");
+        }
+        TiltyardStore distStore = this.busyStore;
+        if (distStore != null && distStore.getMatchCheckpoint(matchKey).isPresent()) {
+            return new ChunkRunResult("already_handled", matchKey, "", 0, 0, "");
+        }
+        if (activeMatches.size() >= maxActiveMatches) {
+            throw new CapacityExceededException("Worker match capacity reached; retry shortly.");
+        }
+
+        String normalizedGameUrl = validateAndNormalizeGameUrl(task.gameUrl());
+        gamesLoading.incrementAndGet();
+        ActiveMatch active = null;
+        try {
+            java.util.function.Function<String, Game> loader = this.gameLoaderOverride;
+            Game game = loader != null ? loader.apply(normalizedGameUrl) : loadGameFromUrl(normalizedGameUrl);
+            StartMatchRequest req = new StartMatchRequest(
+                normalizedGameUrl,
+                task.playerCodes(),
+                task.previewClock(),
+                task.startClock(),
+                task.playClock(),
+                task.tournamentName() == null || task.tournamentName().isBlank()
+                    ? REGULAR_TOURNAMENT_NAME
+                    : task.tournamentName()
+            );
+            active = registerMatchWithGame(req, normalizedGameUrl, game, participatingPlayers, matchKey);
+        } catch (Exception e) {
+            if (active == null && distStore != null) {
+                for (String code : task.playerCodes()) {
+                    if (code != null && code.startsWith("tiltyard://")) {
+                        distStore.clearPlayerBusy(code.substring("tiltyard://".length()), matchKey);
+                    }
+                }
+            }
+            throw e;
+        } finally {
+            gamesLoading.decrementAndGet();
+        }
+
+        ObjectNode snapshot;
+        boolean alreadyTerminal;
+        synchronized (active) {
+            while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                advanceLocked(active);
+            }
+            snapshot = buildPublicSnapshotLocked(active);
+            alreadyTerminal = active.match.isCompleted() || active.aborted;
+        }
+        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+
+        long deadlineMs = chunkBudget == null || chunkBudget.isZero() || chunkBudget.isNegative()
+            ? Long.MAX_VALUE
+            : System.currentTimeMillis() + chunkBudget.toMillis();
+
+        ChunkStatus status;
+        if (active.hasComputerPlayers() && !alreadyTerminal) {
+            status = runStartAndBotLoop(active, deadlineMs);
+        } else {
+            active.started = true;
+            if (alreadyTerminal) {
+                publishNow(active);
+                notifyFinishedIfTerminal(active);
+                status = active.aborted ? ChunkStatus.ABORTED : ChunkStatus.COMPLETED;
+            } else {
+                publishMidMatchIfDue(active, true);
+                status = ChunkStatus.IDLE_WAITING;
+            }
+        }
+        return toChunkRunResult(status, active);
+    }
+
+    public ChunkRunResult continueScheduledMatchChunk(String matchKey, int seq, Duration chunkBudget) throws Exception {
+        if (matchKey == null || matchKey.isBlank()) {
+            throw new IllegalArgumentException("matchKey is required.");
+        }
+        reapIdleAndExpiredMatches();
+        ActiveMatch alreadyActive = activeMatches.get(matchKey);
+        if (alreadyActive != null) {
+            return toChunkRunResult(ChunkStatus.DUPLICATE, alreadyActive);
+        }
+        FinishedMatchRecord finished = finishedSnapshots.get(matchKey);
+        if (finished != null) {
+            return new ChunkRunResult(
+                "already_finished",
+                matchKey,
+                finished.outcome().matchId(),
+                seq,
+                finished.outcome().totalSteps(),
+                finished.outcome().spectatorMatchKey()
+            );
+        }
+
+        ActiveMatch active = null;
+        HandedOffMatch handedOff = handedOffMatches.remove(matchKey);
+        if (handedOff != null && handedOff.active().continuationSeq == seq) {
+            if (activeMatches.size() >= maxActiveMatches) {
+                handedOffMatches.putIfAbsent(matchKey, handedOff);
+                throw new CapacityExceededException("Worker match capacity reached; retry shortly.");
+            }
+            active = handedOff.active();
+            synchronized (active) {
+                active.handedOff = false;
+                active.lastActivityAtMs = System.currentTimeMillis();
+            }
+            if (activeMatches.putIfAbsent(matchKey, active) != null) {
+                return toChunkRunResult(ChunkStatus.DUPLICATE, activeMatches.get(matchKey));
+            }
+            renewBusyMarkers(active);
+        } else {
+            // Cold failover path: reconstruct match state and deterministic scrambler from Datastore checkpoint.
+            TiltyardStore distStore = this.busyStore;
+            Optional<MatchCheckpoint> cpOpt = distStore == null ? Optional.empty() : distStore.getMatchCheckpoint(matchKey);
+            if (cpOpt.isEmpty()) {
+                return new ChunkRunResult("not_found", matchKey, "", seq, 0, "");
+            }
+            MatchCheckpoint cp = cpOpt.get();
+            if (cp.continuationSeq() != seq) {
+                return new ChunkRunResult("stale", matchKey, cp.matchId(), cp.continuationSeq(), 0, cp.spectatorMatchKey());
+            }
+            if (activeMatches.size() >= maxActiveMatches) {
+                throw new CapacityExceededException("Worker match capacity reached; retry shortly.");
+            }
+            gamesLoading.incrementAndGet();
+            try {
+                java.util.function.Function<String, Game> loader = this.gameLoaderOverride;
+                Game game = loader != null ? loader.apply(cp.gameMetaUrl()) : loadGameFromUrl(cp.gameMetaUrl());
+                gdlPoolLock.readLock().lock();
+                try {
+                    Match restored = new Match(cp.matchJson(), game, cp.spectatorAuthToken());
+                    restored.enableScrambling();
+                    StateMachine machine = new ProverStateMachine();
+                    machine.initialize(game.getRules());
+                    active = new ActiveMatch(
+                        cp.matchKey(),
+                        cp.matchId(),
+                        cp.gameMetaUrl(),
+                        game,
+                        machine,
+                        restored,
+                        List.copyOf(cp.roleNames()),
+                        List.copyOf(cp.playerNames()),
+                        new ArrayList<>(cp.playerUrls()),
+                        List.copyOf(cp.isHuman()),
+                        List.copyOf(cp.isRandom()),
+                        Map.of(),
+                        cp.registeredBusyPlayers() == null ? Set.of() : Set.copyOf(cp.registeredBusyPlayers()),
+                        cp.spectatorAuthToken(),
+                        cp.continuationSeq(),
+                        true,
+                        Instant.ofEpochMilli(cp.createdAtMs())
+                    );
+                    active.spectatorMatchKey = cp.spectatorMatchKey() == null ? "" : cp.spectatorMatchKey();
+                    if (cp.legalMoveCounts() != null) {
+                        for (int i = 0; i < Math.min(active.legalMoveCounts.length, cp.legalMoveCounts().size()); i++) {
+                            active.legalMoveCounts[i] = cp.legalMoveCounts().get(i);
+                        }
+                    }
+                    synchronized (active) {
+                        if (!active.match.isCompleted() && !active.aborted) {
+                            fillAutomaticMovesLocked(active);
+                        }
+                    }
+                    if (activeMatches.putIfAbsent(matchKey, active) != null) {
+                        return toChunkRunResult(ChunkStatus.DUPLICATE, activeMatches.get(matchKey));
+                    }
+                } finally {
+                    gdlPoolLock.readLock().unlock();
+                }
+            } finally {
+                gamesLoading.decrementAndGet();
+            }
+            renewBusyMarkers(active);
+        }
+
+        long deadlineMs = chunkBudget == null || chunkBudget.isZero() || chunkBudget.isNegative()
+            ? Long.MAX_VALUE
+            : System.currentTimeMillis() + chunkBudget.toMillis();
+
+        ChunkStatus status;
+        synchronized (active) {
+            if (active.match.isCompleted() || active.aborted) {
+                status = active.aborted ? ChunkStatus.ABORTED : ChunkStatus.COMPLETED;
+            } else {
+                status = null;
+            }
+        }
+        if (status != null) {
+            publishNow(active);
+            notifyFinishedIfTerminal(active);
+        } else {
+            status = requestBotMovesIfNeeded(active, deadlineMs);
+        }
+        return toChunkRunResult(status, active);
+    }
+
+    private ChunkRunResult toChunkRunResult(ChunkStatus status, ActiveMatch active) {
+        if (active == null) {
+            return new ChunkRunResult(status.name().toLowerCase(java.util.Locale.ROOT), "", "", 0, 0, "");
+        }
+        synchronized (active) {
+            return new ChunkRunResult(
+                status.name().toLowerCase(java.util.Locale.ROOT),
+                active.matchKey,
+                active.matchId,
+                active.continuationSeq,
+                active.match.getMoveHistory().size(),
+                active.spectatorMatchKey
+            );
+        }
+    }
+
     ActiveMatch getActiveMatchForTest(String matchKey) {
         return activeMatches.get(matchKey);
     }
@@ -319,6 +622,40 @@ public final class DirectMatchHost {
         Game game,
         List<PlayerRecord> registeredPlayers
     ) throws Exception {
+        ActiveMatch active = registerMatchWithGame(req, normalizedGameUrl, game, registeredPlayers, null);
+        String matchKey = active.matchKey;
+        String matchId = active.matchId;
+        Map<Integer, String> seatTokens = new HashMap<>(active.seatTokens);
+
+        ObjectNode snapshot;
+        boolean alreadyTerminal;
+        synchronized (active) {
+            // Advance immediately if no human or robot moves are needed on turn 0
+            while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                advanceLocked(active);
+            }
+            snapshot = buildPublicSnapshotLocked(active);
+            alreadyTerminal = active.match.isCompleted() || active.aborted;
+        }
+        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+
+        if (active.hasComputerPlayers() && !alreadyTerminal) {
+            executor.submit(() -> runStartAndBotLoop(active, Long.MAX_VALUE));
+        } else {
+            active.started = true;
+            publishAsync(active, alreadyTerminal);
+        }
+
+        return new StartMatchResult(matchKey, matchId, Collections.unmodifiableMap(seatTokens), snapshot);
+    }
+
+    private ActiveMatch registerMatchWithGame(
+        StartMatchRequest req,
+        String normalizedGameUrl,
+        Game game,
+        List<PlayerRecord> registeredPlayers,
+        String presetMatchKey
+    ) throws Exception {
         ActiveMatch active;
         Map<Integer, String> seatTokens = new HashMap<>();
         Set<String> busyNow = new HashSet<>(busyPlayerNames());
@@ -328,7 +665,9 @@ public final class DirectMatchHost {
             busyNow.addAll(distStore.listBusyPlayerNames(claimNowMs));
         }
         List<String> claimedBusyPlayers = new ArrayList<>();
-        String claimedMatchKey = CryptoTokens.generateToken(16);
+        String claimedMatchKey = (presetMatchKey != null && !presetMatchKey.isBlank())
+            ? presetMatchKey
+            : CryptoTokens.generateToken(16);
         boolean matchRegistered = false;
         gdlPoolLock.readLock().lock();
         try {
@@ -370,7 +709,8 @@ public final class DirectMatchHost {
                     if (p == null || p.url().isBlank()) {
                         throw new IllegalArgumentException("Unknown or unconfigured Tiltyard player: " + name);
                     }
-                    if (!"tiltyard_continuous".equals(req.tournamentName()) && busyNow.contains(p.name())) {
+                    boolean hasPresetKey = presetMatchKey != null && !presetMatchKey.isBlank();
+                    if (!hasPresetKey && !REGULAR_TOURNAMENT_NAME.equals(req.tournamentName()) && busyNow.contains(p.name())) {
                         throw new CapacityExceededException("Player is currently busy in another match: " + p.name());
                     }
                     if (distStore != null && !claimedBusyPlayers.contains(p.name())) {
@@ -438,6 +778,7 @@ public final class DirectMatchHost {
             fillAutomaticMovesLocked(active);
             activeMatches.put(matchKey, active);
             matchRegistered = true;
+            return active;
         } finally {
             gdlPoolLock.readLock().unlock();
             if (!matchRegistered && distStore != null) {
@@ -446,30 +787,6 @@ public final class DirectMatchHost {
                 }
             }
         }
-
-        String matchKey = active.matchKey;
-        String matchId = active.matchId;
-
-        ObjectNode snapshot;
-        boolean alreadyTerminal;
-        synchronized (active) {
-            // Advance immediately if no human or robot moves are needed on turn 0
-            while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
-                advanceLocked(active);
-            }
-            snapshot = buildPublicSnapshotLocked(active);
-            alreadyTerminal = active.match.isCompleted() || active.aborted;
-        }
-        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
-
-        if (active.hasComputerPlayers() && !alreadyTerminal) {
-            executor.submit(() -> runStartAndBotLoop(active));
-        } else {
-            active.started = true;
-            publishAsync(active, alreadyTerminal);
-        }
-
-        return new StartMatchResult(matchKey, matchId, Collections.unmodifiableMap(new HashMap<>(seatTokens)), snapshot);
     }
 
     public MoveResult submitHumanMove(String matchKey, int playerIndex, int forStep, String moveTerm, String seatToken) {
@@ -542,7 +859,7 @@ public final class DirectMatchHost {
         } else {
             publishAsync(active, terminal);
             if (active.hasComputerPlayers() && !terminal) {
-                executor.submit(() -> requestBotMovesIfNeeded(active));
+                executor.submit(() -> requestBotMovesIfNeeded(active, Long.MAX_VALUE));
             }
         }
         return new MoveResult(200, "accepted", snapshot);
@@ -685,7 +1002,7 @@ public final class DirectMatchHost {
         }
     }
 
-    private void runStartAndBotLoop(ActiveMatch active) {
+    private ChunkStatus runStartAndBotLoop(ActiveMatch active, long chunkDeadlineMs) {
         List<Role> roles = active.machine.getRoles();
         int previewClock = active.match.getPreviewClock();
         if (previewClock > 0) {
@@ -788,27 +1105,33 @@ public final class DirectMatchHost {
             active.started = true;
             active.lastActivityAtMs = System.currentTimeMillis();
         }
-        publishAsync(active, false);
-        requestBotMovesIfNeeded(active);
+        publishMidMatchIfDue(active, true);
+        return requestBotMovesIfNeeded(active, chunkDeadlineMs);
     }
 
     private record BotMoveFetch(int seat, String chosenMove, String error) {}
 
-    private void requestBotMovesIfNeeded(ActiveMatch active) {
+    private ChunkStatus requestBotMovesIfNeeded(ActiveMatch active, long chunkDeadlineMs) {
         synchronized (active) {
-            if (active.advancing || active.aborted || active.match.isCompleted() || !active.started) {
-                return;
+            if (active.advancing || active.handedOff || active.aborted || active.match.isCompleted() || !active.started) {
+                if (active.match.isCompleted()) return ChunkStatus.COMPLETED;
+                if (active.aborted) return ChunkStatus.ABORTED;
+                if (active.handedOff) return ChunkStatus.HANDED_OFF;
+                return ChunkStatus.IDLE_WAITING;
             }
             active.advancing = true;
         }
+        ChunkStatus finalStatus = ChunkStatus.IDLE_WAITING;
         try {
             while (true) {
                 int step;
                 List<Move> lastMoves;
                 List<Integer> waitingBots = new ArrayList<>();
+                boolean shouldHandOff = false;
                 synchronized (active) {
                     if (active.aborted || active.match.isCompleted()) {
                         active.advancing = false;
+                        finalStatus = active.aborted ? ChunkStatus.ABORTED : ChunkStatus.COMPLETED;
                         break;
                     }
                     step = active.match.getMoveHistory().size();
@@ -819,9 +1142,21 @@ public final class DirectMatchHost {
                     }
                     if (waitingBots.isEmpty()) {
                         active.advancing = false;
+                        finalStatus = ChunkStatus.IDLE_WAITING;
                         break;
                     }
+                    if (chunkDeadlineMs != Long.MAX_VALUE
+                        && System.currentTimeMillis() >= chunkDeadlineMs
+                        && taskDispatcher != null
+                        && busyStore != null) {
+                        shouldHandOff = true;
+                    }
                     lastMoves = step == 0 ? null : toMoveList(active, active.match.getMoveHistory().get(step - 1));
+                }
+
+                if (shouldHandOff) {
+                    finalStatus = handoffMatchChunk(active);
+                    break;
                 }
 
                 String playReq = RequestBuilder.getPlayRequest(active.matchId, lastMoves, active.match.getGdlScrambler());
@@ -888,6 +1223,7 @@ public final class DirectMatchHost {
                         active.advancing = false;
                     } else {
                         active.advancing = false;
+                        finalStatus = ChunkStatus.IDLE_WAITING;
                         break;
                     }
                 }
@@ -902,13 +1238,15 @@ public final class DirectMatchHost {
                                 finalMoves = lastIdx >= 0 ? toMoveList(active, active.match.getMoveHistory().get(lastIdx)) : null;
                             }
                             sendTerminalBotMessage(active, RequestBuilder.getStopRequest(active.matchId, finalMoves, active.match.getGdlScrambler()));
+                            finalStatus = ChunkStatus.COMPLETED;
                         } else {
                             sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
+                            finalStatus = ChunkStatus.ABORTED;
                         }
                         notifyFinishedIfTerminal(active);
                         break;
                     } else {
-                        publishAsync(active, false);
+                        publishMidMatchIfDue(active, false);
                     }
                 }
             }
@@ -916,9 +1254,95 @@ public final class DirectMatchHost {
             synchronized (active) {
                 active.advancing = false;
             }
-            if (active.match.isCompleted() || active.aborted) {
+            if (!active.handedOff && (active.match.isCompleted() || active.aborted)) {
                 notifyFinishedIfTerminal(active);
             }
+        }
+        return finalStatus;
+    }
+
+    private ChunkStatus handoffMatchChunk(ActiveMatch active) {
+        TiltyardStore distStore = this.busyStore;
+        MatchTaskDispatcher dispatcher = this.taskDispatcher;
+        long now = System.currentTimeMillis();
+        int nextSeq;
+        MatchCheckpoint checkpoint;
+        synchronized (active) {
+            if (active.aborted || active.match.isCompleted()) {
+                active.advancing = false;
+                return active.aborted ? ChunkStatus.ABORTED : ChunkStatus.COMPLETED;
+            }
+            nextSeq = ++active.continuationSeq;
+            active.handedOff = true;
+            active.advancing = false;
+            List<Integer> legals = new ArrayList<>(active.legalMoveCounts.length);
+            for (int c : active.legalMoveCounts) {
+                legals.add(c);
+            }
+            checkpoint = new MatchCheckpoint(
+                active.matchKey,
+                nextSeq,
+                active.matchId,
+                active.gameMetaUrl,
+                active.match.toJSON(),
+                List.copyOf(active.roleNames),
+                List.copyOf(active.playerNames),
+                new ArrayList<>(active.playerUrls),
+                List.copyOf(active.isHuman),
+                List.copyOf(active.isRandom),
+                Set.copyOf(active.registeredBusyPlayers),
+                active.spectatorAuthToken,
+                active.spectatorMatchKey == null ? "" : active.spectatorMatchKey,
+                legals,
+                active.match.getTournamentNameFromHost() == null ? "" : active.match.getTournamentNameFromHost(),
+                active.createdAt.toEpochMilli(),
+                now
+            );
+        }
+
+        boolean movedToHandedOff = false;
+        try {
+            renewBusyMarkers(active);
+            distStore.saveMatchCheckpoint(checkpoint);
+            handedOffMatches.put(active.matchKey, new HandedOffMatch(active, now));
+            activeMatches.remove(active.matchKey, active);
+            movedToHandedOff = true;
+            dispatcher.enqueueMatchContinuation(active.matchKey, nextSeq);
+            LOG.info("Handed off match {} (matchJsonChars={}, continuationSeq={})", active.matchId, checkpoint.matchJson().length(), nextSeq);
+            return ChunkStatus.HANDED_OFF;
+        } catch (Exception e) {
+            LOG.error("Failed handing off match {} (seq={}); aborting cleanly: {}", active.matchId, nextSeq, e.getMessage(), e);
+            if (movedToHandedOff) {
+                handedOffMatches.remove(active.matchKey);
+                activeMatches.put(active.matchKey, active);
+            }
+            ObjectNode snapshot;
+            synchronized (active) {
+                active.handedOff = false;
+                if (!active.match.isCompleted() && !active.aborted) {
+                    active.aborted = true;
+                    active.match.markAborted();
+                }
+                snapshot = buildPublicSnapshotLocked(active);
+            }
+            sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+            publishNow(active);
+            if (active.hasComputerPlayers()) {
+                sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
+            }
+            notifyFinishedIfTerminal(active);
+            return ChunkStatus.ABORTED;
+        }
+    }
+
+    private void renewBusyMarkers(ActiveMatch active) {
+        TiltyardStore distStore = this.busyStore;
+        if (distStore == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (String name : active.registeredBusyPlayers) {
+            distStore.tryMarkPlayerBusy(name, active.matchKey, now, BUSY_MARKER_TTL_MS);
         }
     }
 
@@ -1140,6 +1564,25 @@ public final class DirectMatchHost {
         return node;
     }
 
+    private void publishMidMatchIfDue(ActiveMatch active, boolean forceImmediate) {
+        long intervalMs = config.midMatchPublishIntervalMs();
+        long now = System.currentTimeMillis();
+        boolean shouldPublish;
+        synchronized (active) {
+            shouldPublish = forceImmediate
+                || intervalMs <= 0L
+                || active.spectatorMatchKey == null
+                || active.spectatorMatchKey.isEmpty()
+                || (now - active.lastMidMatchPublishAtMs) >= intervalMs;
+            if (shouldPublish) {
+                active.lastMidMatchPublishAtMs = now;
+            }
+        }
+        if (shouldPublish) {
+            publishAsync(active, false);
+        }
+    }
+
     private void publishAsync(ActiveMatch active, boolean notifyOnComplete) {
         executor.submit(() -> {
             publishNow(active);
@@ -1259,10 +1702,22 @@ public final class DirectMatchHost {
                 if (archived != null) {
                     finishedSnapshots.put(active.matchKey, archived);
                     activeMatches.remove(active.matchKey, active);
+                    handedOffMatches.remove(active.matchKey);
                     TiltyardStore distStore = this.busyStore;
                     if (distStore != null) {
                         for (String name : active.registeredBusyPlayers) {
                             distStore.clearPlayerBusy(name, active.matchKey);
+                        }
+                        distStore.deleteMatchCheckpoint(active.matchKey);
+                    }
+                    MatchTaskDispatcher dispatcher = this.taskDispatcher;
+                    if (dispatcher != null
+                        && REGULAR_TOURNAMENT_NAME.equals(outcome.tournamentName())
+                        && config.nextRoundDelaySeconds() > 0) {
+                        try {
+                            dispatcher.scheduleNextRound(Duration.ofSeconds(config.nextRoundDelaySeconds()));
+                        } catch (Exception e) {
+                            LOG.warn("Failed scheduling next round after {}: {}", active.matchId, e.getMessage());
                         }
                     }
                     evictOldFinishedSnapshots();
@@ -1403,6 +1858,8 @@ public final class DirectMatchHost {
     void reapIdleAndExpiredMatches() {
         reapIdleMatches();
         evictOldFinishedSnapshots();
+        long cutoffMs = System.currentTimeMillis() - HANDED_OFF_TTL_MS;
+        handedOffMatches.entrySet().removeIf(entry -> entry.getValue().handedOffAtMs() < cutoffMs);
     }
 
     int reapIdleMatches() {

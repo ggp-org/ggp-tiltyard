@@ -33,9 +33,23 @@ public record TiltyardConfig(
     String firebaseAppId,
     String sessionSecretName,
     String bugScreenshotsBucket,
-    String githubBugPatSecretName
+    String githubBugPatSecretName,
+    String serviceMode,
+    String tasksLocation,
+    String tasksQueue,
+    String workerBaseUrl,
+    String tasksOidcServiceAccount,
+    int matchChunkSeconds,
+    int nextRoundDelaySeconds,
+    int maxMatchesPerRound,
+    int maxActiveMatches,
+    long midMatchPublishIntervalMs
 ) {
     public static final String EXPECTED_TILTYARD_HOST_ID = "90bd08a7df7b8113a45f1e537c1853c3974006b2";
+    public static final int DEFAULT_MATCH_CHUNK_SECONDS = 480;
+    public static final int DEFAULT_NEXT_ROUND_DELAY_SECONDS = 15;
+    public static final int DEFAULT_MAX_MATCHES_PER_ROUND = 2;
+    public static final int DEFAULT_MAX_ACTIVE_MATCHES = 200;
 
     public TiltyardConfig(
         int port,
@@ -65,7 +79,10 @@ public record TiltyardConfig(
             signingSecretName, allowDatastoreKeyFallback, oidcAudience, oidcAllowedEmails,
             firebaseAuthEnabled, maxPlayersPerUser, allowedOrigins, readRateLimitPerMinute,
             writeRateLimitPerMinute, trustedProxyHops, staticDir, adminEmails,
-            firebaseApiKey, firebaseAuthDomain, firebaseAppId, "", "", ""
+            firebaseApiKey, firebaseAuthDomain, firebaseAppId, "", "", "",
+            "web", "", "", "", "",
+            DEFAULT_MATCH_CHUNK_SECONDS, DEFAULT_NEXT_ROUND_DELAY_SECONDS,
+            DEFAULT_MAX_MATCHES_PER_ROUND, DEFAULT_MAX_ACTIVE_MATCHES, 0L
         );
     }
 
@@ -98,8 +115,61 @@ public record TiltyardConfig(
             signingSecretName, allowDatastoreKeyFallback, oidcAudience, oidcAllowedEmails,
             firebaseAuthEnabled, maxPlayersPerUser, allowedOrigins, readRateLimitPerMinute,
             writeRateLimitPerMinute, trustedProxyHops, staticDir, adminEmails,
-            firebaseApiKey, firebaseAuthDomain, firebaseAppId, sessionSecretName, "", ""
+            firebaseApiKey, firebaseAuthDomain, firebaseAppId, sessionSecretName, "", "",
+            "web", "", "", "", "",
+            DEFAULT_MATCH_CHUNK_SECONDS, DEFAULT_NEXT_ROUND_DELAY_SECONDS,
+            DEFAULT_MAX_MATCHES_PER_ROUND, DEFAULT_MAX_ACTIVE_MATCHES, 0L
         );
+    }
+
+    public TiltyardConfig(
+        int port,
+        String projectId,
+        String gameRepoUrl,
+        String matchesBaseUrl,
+        String databaseBaseUrl,
+        String avatarsBucket,
+        String signingSecretName,
+        boolean allowDatastoreKeyFallback,
+        String oidcAudience,
+        Set<String> oidcAllowedEmails,
+        boolean firebaseAuthEnabled,
+        int maxPlayersPerUser,
+        Set<String> allowedOrigins,
+        int readRateLimitPerMinute,
+        int writeRateLimitPerMinute,
+        int trustedProxyHops,
+        String staticDir,
+        Set<String> adminEmails,
+        String firebaseApiKey,
+        String firebaseAuthDomain,
+        String firebaseAppId,
+        String sessionSecretName,
+        String bugScreenshotsBucket,
+        String githubBugPatSecretName
+    ) {
+        this(
+            port, projectId, gameRepoUrl, matchesBaseUrl, databaseBaseUrl, avatarsBucket,
+            signingSecretName, allowDatastoreKeyFallback, oidcAudience, oidcAllowedEmails,
+            firebaseAuthEnabled, maxPlayersPerUser, allowedOrigins, readRateLimitPerMinute,
+            writeRateLimitPerMinute, trustedProxyHops, staticDir, adminEmails,
+            firebaseApiKey, firebaseAuthDomain, firebaseAppId, sessionSecretName,
+            bugScreenshotsBucket, githubBugPatSecretName,
+            "web", "", "", "", "",
+            DEFAULT_MATCH_CHUNK_SECONDS, DEFAULT_NEXT_ROUND_DELAY_SECONDS,
+            DEFAULT_MAX_MATCHES_PER_ROUND, DEFAULT_MAX_ACTIVE_MATCHES, 0L
+        );
+    }
+
+    public boolean isWorkerMode() {
+        return "worker".equalsIgnoreCase(serviceMode);
+    }
+
+    public boolean isCloudTasksConfigured() {
+        return tasksLocation != null && !tasksLocation.isBlank()
+            && tasksQueue != null && !tasksQueue.isBlank()
+            && workerBaseUrl != null && !workerBaseUrl.isBlank()
+            && tasksOidcServiceAccount != null && !tasksOidcServiceAccount.isBlank();
     }
 
     public static TiltyardConfig fromEnv() {
@@ -167,7 +237,17 @@ public record TiltyardConfig(
             envOrDefault("GGP_FIREBASE_APP_ID", ""),
             envOrDefault("GGP_SESSION_SECRET", defaultSessionSecret),
             envOrDefault("GGP_BUG_SCREENSHOTS_BUCKET", defaultBugScreenshotsBucket),
-            githubBugSecret
+            githubBugSecret,
+            envOrDefault("GGP_SERVICE_MODE", "web"),
+            envOrDefault("GGP_TASKS_LOCATION", ""),
+            envOrDefault("GGP_TASKS_QUEUE", ""),
+            stripTrailingSlash(envOrDefault("GGP_WORKER_BASE_URL", "")),
+            envOrDefault("GGP_TASKS_OIDC_SA", ""),
+            parseInt(System.getenv("GGP_MATCH_CHUNK_SECONDS"), DEFAULT_MATCH_CHUNK_SECONDS, 30, 540),
+            parseInt(System.getenv("GGP_NEXT_ROUND_DELAY_SECONDS"), DEFAULT_NEXT_ROUND_DELAY_SECONDS, 5, 3600),
+            parseInt(System.getenv("GGP_MAX_MATCHES_PER_ROUND"), DEFAULT_MAX_MATCHES_PER_ROUND, 1, 20),
+            parseInt(System.getenv("GGP_MAX_ACTIVE_MATCHES"), DEFAULT_MAX_ACTIVE_MATCHES, 1, 500),
+            parseLong(System.getenv("GGP_MID_MATCH_PUBLISH_INTERVAL_MS"), 0L, 0L, 60_000L)
         );
     }
 
@@ -194,6 +274,17 @@ public record TiltyardConfig(
         }
         try {
             return Math.max(min, Math.min(max, Integer.parseInt(raw.trim())));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static long parseLong(String raw, long fallback, long min, long max) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Math.max(min, Math.min(max, Long.parseLong(raw.trim())));
         } catch (NumberFormatException e) {
             return fallback;
         }

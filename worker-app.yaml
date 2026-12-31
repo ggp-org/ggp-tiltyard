@@ -1,0 +1,38 @@
+service: worker
+runtime: java21
+instance_class: F1
+service_account: 559907751382-compute@developer.gserviceaccount.com
+entrypoint: java -Djava.awt.headless=true -Xmx176m -XX:MaxMetaspaceSize=96m -XX:ReservedCodeCacheSize=24m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -cp app.jar:libs/* org.ggp.tiltyard.TiltyardServer
+automatic_scaling:
+  min_instances: 0
+  max_instances: 2
+  max_concurrent_requests: 5
+  max_idle_instances: 1
+  min_pending_latency: 5s
+  target_cpu_utilization: 0.95
+  target_throughput_utilization: 0.95
+handlers:
+  - url: /.*
+    script: auto
+    secure: optional
+env_variables:
+  GOOGLE_CLOUD_PROJECT: "ggp-apollo-hrd"
+  GGP_SERVICE_MODE: "worker"
+  GGP_SIGNING_SECRET: "projects/ggp-apollo-hrd/secrets/tiltyard-signing-key/versions/latest"
+  GGP_ALLOW_DATASTORE_KEY_FALLBACK: "false"
+  GGP_DATABASE_URL: "https://database.ggp.org"
+  GGP_MATCHES_URL: "https://matches.ggp.org/"
+  GGP_REPO_URL: "https://games.ggp.org/base/"
+  GGP_FIREBASE_AUTH_ENABLED: "false"
+  GGP_STATIC_DIR: "/nonexistent"
+  GGP_OIDC_AUDIENCE: "https://worker-dot-ggp-apollo-hrd.uc.r.appspot.com"
+  GGP_OIDC_ALLOWED_EMAILS: "559907751382-compute@developer.gserviceaccount.com,ggp-apollo-hrd@appspot.gserviceaccount.com"
+  GGP_TASKS_LOCATION: "us-central1"
+  GGP_TASKS_QUEUE: "tiltyard-matches"
+  GGP_WORKER_BASE_URL: "https://worker-dot-ggp-apollo-hrd.uc.r.appspot.com"
+  GGP_TASKS_OIDC_SA: "559907751382-compute@developer.gserviceaccount.com"
+  GGP_MATCH_CHUNK_SECONDS: "480"
+  GGP_NEXT_ROUND_DELAY_SECONDS: "15"
+  GGP_MAX_MATCHES_PER_ROUND: "4"
+  GGP_MAX_ACTIVE_MATCHES: "5"
+  GGP_MID_MATCH_PUBLISH_INTERVAL_MS: "0"

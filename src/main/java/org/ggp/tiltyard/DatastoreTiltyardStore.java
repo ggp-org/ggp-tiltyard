@@ -1,5 +1,9 @@
 package org.ggp.tiltyard;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.cloud.Timestamp;
+import com.google.cloud.datastore.Blob;
+import com.google.cloud.datastore.BlobValue;
 import com.google.cloud.datastore.Datastore;
 import com.google.cloud.datastore.DatastoreException;
 import com.google.cloud.datastore.Entity;
@@ -8,14 +12,21 @@ import com.google.cloud.datastore.ListValue;
 import com.google.cloud.datastore.Query;
 import com.google.cloud.datastore.QueryResults;
 import com.google.cloud.datastore.StringValue;
+import com.google.cloud.datastore.StructuredQuery;
 import com.google.cloud.datastore.Transaction;
 import com.google.cloud.datastore.Value;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import org.ggp.cloud.datastore.DatastoreClients;
 
 /**
@@ -30,8 +41,11 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
     public static final String SCHEDULER_LEASE_KIND = "SchedulerLease";
     public static final String SCHEDULER_LEASE_KEY = "default";
     public static final String ACTIVE_PLAYER_BUSY_KIND = "ActivePlayerBusy";
+    public static final String MATCH_CHECKPOINT_KIND = "MatchCheckpoint";
     public static final String BUG_REPORT_CONTACT_KIND = "BugReportContact";
+    private static final long CHECKPOINT_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final int MAX_TX_ATTEMPTS = 5;
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final Datastore datastore;
 
@@ -42,6 +56,21 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
     @Override
     public List<PlayerRecord> listPlayers() {
         Query<Entity> query = Query.newEntityQueryBuilder().setKind(PLAYER_KIND).build();
+        QueryResults<Entity> results = datastore.run(query);
+        List<PlayerRecord> players = new ArrayList<>();
+        while (results.hasNext()) {
+            players.add(fromPlayerEntity(results.next()));
+        }
+        players.sort(Comparator.comparing(PlayerRecord::name, String.CASE_INSENSITIVE_ORDER));
+        return players;
+    }
+
+    @Override
+    public List<PlayerRecord> listEnabledPlayers() {
+        Query<Entity> query = Query.newEntityQueryBuilder()
+            .setKind(PLAYER_KIND)
+            .setFilter(StructuredQuery.PropertyFilter.eq("isEnabled", true))
+            .build();
         QueryResults<Entity> results = datastore.run(query);
         List<PlayerRecord> players = new ArrayList<>();
         while (results.hasNext()) {
@@ -225,6 +254,83 @@ public final class DatastoreTiltyardStore implements TiltyardStore {
             }
         } catch (DatastoreException e) {
             if (tx.isActive()) tx.rollback();
+        }
+    }
+
+    @Override
+    public void saveMatchCheckpoint(MatchCheckpoint checkpoint) {
+        if (checkpoint == null || checkpoint.matchKey() == null || checkpoint.matchKey().isBlank()) {
+            return;
+        }
+        try {
+            byte[] jsonBytes = MAPPER.writeValueAsBytes(checkpoint);
+            byte[] gzipped = gzip(jsonBytes);
+            long expireAtMs = System.currentTimeMillis() + CHECKPOINT_TTL_MS;
+            Timestamp expireTs = Timestamp.ofTimeSecondsAndNanos(
+                expireAtMs / 1000L, (int) ((expireAtMs % 1000L) * 1_000_000L)
+            );
+            Key key = datastore.newKeyFactory().setKind(MATCH_CHECKPOINT_KIND).newKey(checkpoint.matchKey());
+            Entity entity = Entity.newBuilder(key)
+                .set("payloadGzip", BlobValue.newBuilder(Blob.copyFrom(gzipped)).setExcludeFromIndexes(true).build())
+                .set("continuationSeq", (long) checkpoint.continuationSeq())
+                .set("updatedAtMs", checkpoint.updatedAtMs())
+                .set("expireAt", expireTs)
+                .build();
+            datastore.put(entity);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed serializing match checkpoint " + checkpoint.matchKey(), e);
+        }
+    }
+
+    @Override
+    public Optional<MatchCheckpoint> getMatchCheckpoint(String matchKey) {
+        if (matchKey == null || matchKey.isBlank()) {
+            return Optional.empty();
+        }
+        Key key = datastore.newKeyFactory().setKind(MATCH_CHECKPOINT_KIND).newKey(matchKey);
+        Entity entity = datastore.get(key);
+        if (entity == null || !entity.contains("payloadGzip")) {
+            return Optional.empty();
+        }
+        try {
+            byte[] gzipped = entity.getBlob("payloadGzip").toByteArray();
+            byte[] jsonBytes = gunzip(gzipped);
+            return Optional.of(MAPPER.readValue(jsonBytes, MatchCheckpoint.class));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed deserializing match checkpoint " + matchKey, e);
+        }
+    }
+
+    @Override
+    public void deleteMatchCheckpoint(String matchKey) {
+        if (matchKey == null || matchKey.isBlank()) {
+            return;
+        }
+        try {
+            Key key = datastore.newKeyFactory().setKind(MATCH_CHECKPOINT_KIND).newKey(matchKey);
+            datastore.delete(key);
+        } catch (DatastoreException ignored) {
+            // Best-effort cleanup; TTL removes expired checkpoints automatically.
+        }
+    }
+
+    private static byte[] gzip(byte[] raw) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(64, raw.length / 3));
+        try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+            gz.write(raw);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] gunzip(byte[] compressed) throws IOException {
+        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(compressed));
+             ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(128, compressed.length * 3))) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gz.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
         }
     }
 

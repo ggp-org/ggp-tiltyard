@@ -9,6 +9,10 @@ import java.util.Optional;
 public interface TiltyardStore {
     List<PlayerRecord> listPlayers();
 
+    default List<PlayerRecord> listEnabledPlayers() {
+        return listPlayers().stream().filter(PlayerRecord::enabled).toList();
+    }
+
     Optional<PlayerRecord> getPlayer(String name);
 
     void savePlayer(PlayerRecord record);
@@ -53,6 +57,16 @@ public interface TiltyardStore {
     }
 
     default void clearPlayerBusy(String playerName, String matchKey) {
+    }
+
+    default void saveMatchCheckpoint(MatchCheckpoint checkpoint) {
+    }
+
+    default Optional<MatchCheckpoint> getMatchCheckpoint(String matchKey) {
+        return Optional.empty();
+    }
+
+    default void deleteMatchCheckpoint(String matchKey) {
     }
 
     List<TournamentRecord> listTournaments();
