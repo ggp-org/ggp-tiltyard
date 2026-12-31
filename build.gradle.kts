@@ -90,14 +90,18 @@ repositories {
 
 configurations.configureEach {
     exclude(group = "io.grpc", module = "grpc-xds")
+    exclude(group = "io.grpc", module = "grpc-netty-shaded")
+    exclude(group = "io.grpc", module = "grpc-services")
+    exclude(group = "io.grpc", module = "grpc-alts")
+    exclude(group = "io.grpc", module = "grpc-googleapis")
     exclude(group = "org.conscrypt", module = "conscrypt-openjdk-uber")
     exclude(group = "com.google.cloud", module = "google-cloud-firestore")
+    exclude(group = "com.google.cloud", module = "google-cloud-monitoring")
 }
 
 dependencies {
     implementation("org.ggp:ggp-cloud-common:2.1.0")
     implementation("com.google.cloud:google-cloud-storage")
-    implementation("com.google.cloud:google-cloud-secretmanager")
     implementation("com.google.firebase:firebase-admin:9.12.0")
     implementation("io.javalin:javalin:6.7.0")
     implementation("ch.qos.logback:logback-classic:1.5.38")

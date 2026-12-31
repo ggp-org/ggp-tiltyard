@@ -3,12 +3,6 @@ package org.ggp.tiltyard;
 import com.google.cloud.datastore.Datastore;
 import com.google.cloud.datastore.Entity;
 import com.google.cloud.datastore.Key;
-import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
-import com.google.cloud.secretmanager.v1.SecretName;
-import com.google.cloud.secretmanager.v1.SecretPayload;
-import com.google.cloud.secretmanager.v1.SecretVersion;
-import com.google.protobuf.ByteString;
-import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import org.ggp.base.util.crypto.BaseCryptography.EncodedKeyPair;
 import org.ggp.base.util.crypto.SignableJSON;
@@ -85,13 +79,14 @@ public final class AdminMaintenanceMain {
             System.exit(1);
         }
 
-        SecretName secretName = SecretName.of(projectId, "tiltyard-signing-key");
-        try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
-            SecretPayload payload = SecretPayload.newBuilder()
-                .setData(ByteString.copyFrom(raw.getBytes(StandardCharsets.UTF_8)))
-                .build();
-            SecretVersion version = client.addSecretVersion(secretName, payload);
-            LOG.info("Migrated signing key to {} (verified public hostId={})", version.getName(), hostId);
+        try {
+            String versionName = SecretManagerRestClient.getDefault()
+                .addSecretVersion(projectId, "tiltyard-signing-key", raw);
+            LOG.info("Migrated signing key to {} (verified public hostId={})", versionName, hostId);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.error("Interrupted writing secret version");
+            System.exit(1);
         } catch (Exception e) {
             LOG.error("Failed writing secret version: {}", e.getClass().getSimpleName());
             System.exit(1);

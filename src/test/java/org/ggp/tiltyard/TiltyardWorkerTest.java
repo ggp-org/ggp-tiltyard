@@ -681,7 +681,8 @@ class TiltyardWorkerTest {
             TiltyardConfig cfg = workerConfig(matchesUrl, 3, 0L);
             SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(1024 * 1024);
 
-            DirectMatchHost host1 = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), client, new SseBroadcaster(), Duration.ZERO);
+            SseBroadcaster sse1 = new SseBroadcaster();
+            DirectMatchHost host1 = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), client, sse1, Duration.ZERO);
             host1.setBusyStore(sharedStore);
             RecordingDispatcher d1 = new RecordingDispatcher();
             host1.setTaskDispatcher(d1);
@@ -711,6 +712,7 @@ class TiltyardWorkerTest {
             host1.shutdownGracefully(Duration.ofSeconds(2));
             chunkThread.join(5_000L);
             assertEquals(null, chunkError.get(), "chunkThread must exit cleanly on shutdown");
+            assertEquals(0, sse1.topicCount(), "Worker mode must not retain SSE topics when unsubscribed");
 
             assertFalse(d1.continuations.isEmpty(), "Shutdown must enqueue a continuation task");
             MatchCheckpoint cp = sharedStore.getMatchCheckpoint("shutdown-key-1").orElseThrow();
@@ -718,7 +720,8 @@ class TiltyardWorkerTest {
             assertTrue(terminalMsgs.stream().noneMatch(m -> m.toLowerCase().contains("abort")), "Must not send ABORT to bot on checkpointed shutdown");
 
             // Resume on a brand-new worker instance sharing only Datastore
-            DirectMatchHost host2 = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), client, new SseBroadcaster(), Duration.ZERO);
+            SseBroadcaster sse2 = new SseBroadcaster();
+            DirectMatchHost host2 = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), client, sse2, Duration.ZERO);
             host2.setBusyStore(sharedStore);
             RecordingDispatcher d2 = new RecordingDispatcher();
             host2.setTaskDispatcher(d2);
@@ -726,7 +729,13 @@ class TiltyardWorkerTest {
 
             DirectMatchHost.ChunkRunResult resumed = host2.continueScheduledMatchChunk("shutdown-key-1", cp.continuationSeq(), Duration.ofSeconds(15));
             assertEquals("completed", resumed.status());
+            assertEquals(0, sse2.topicCount(), "Resumed worker must not retain SSE topics when unsubscribed");
             assertTrue(terminalMsgs.stream().anyMatch(m -> m.toLowerCase().contains("stop")), "Resumed match must send STOP on completion");
+            assertFalse(publishes.isEmpty(), "Expected final match publish");
+            external.JSON.JSONObject publishedJson = new external.JSON.JSONObject(publishes.get(publishes.size() - 1).get("DATA"));
+            assertEquals(7, publishedJson.getJSONArray("states").length(), "Compacted worker history must preserve initial state + all 6 steps");
+            assertEquals(7, publishedJson.getJSONArray("stateTimes").length(), "Compacted worker history must preserve all stateTimes");
+            assertEquals(6, publishedJson.getJSONArray("moves").length(), "Must preserve all 6 moves");
         } finally {
             bot.stop(0);
             matches.stop(0);

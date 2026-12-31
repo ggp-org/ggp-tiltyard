@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
@@ -34,10 +37,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import org.ggp.base.server.request.RequestBuilder;
 import org.ggp.base.util.game.Game;
 import org.ggp.base.util.gdl.factory.GdlFactory;
 import org.ggp.base.util.gdl.grammar.GdlPool;
+import org.ggp.base.util.gdl.grammar.GdlSentence;
 import org.ggp.base.util.gdl.grammar.GdlTerm;
 import org.ggp.base.util.match.Match;
 import org.ggp.base.util.statemachine.MachineState;
@@ -233,6 +239,10 @@ public final class DirectMatchHost {
         int continuationSeq;
         volatile long lastActivityAtMs;
         volatile long lastMidMatchPublishAtMs;
+        final boolean compactStateHistory;
+        final List<byte[]> archivedStatesGz;
+        final List<Long> stateTimesMs;
+        MachineState latestState;
         volatile String spectatorMatchKey = "";
         volatile boolean finalPublished = false;
         volatile String lastPublishedError = "";
@@ -255,7 +265,8 @@ public final class DirectMatchHost {
             this(
                 matchKey, matchId, gameMetaUrl, game, machine, match, roleNames,
                 playerNames, playerUrls, isHuman, isRandom, seatTokens,
-                registeredBusyPlayers, null, 0, false, Instant.now()
+                registeredBusyPlayers, null, 0, false, Instant.now(),
+                false, null, null, null
             );
         }
 
@@ -276,7 +287,11 @@ public final class DirectMatchHost {
             String presetSpectatorAuthToken,
             int initialContinuationSeq,
             boolean initialStarted,
-            Instant createdAt
+            Instant createdAt,
+            boolean compactStateHistory,
+            List<byte[]> archivedStatesGz,
+            List<Long> stateTimesMs,
+            MachineState initialLatestState
         ) {
             this.matchKey = matchKey;
             this.matchId = matchId;
@@ -301,6 +316,10 @@ public final class DirectMatchHost {
             this.started = initialStarted;
             this.createdAt = createdAt == null ? Instant.now() : createdAt;
             this.lastActivityAtMs = System.currentTimeMillis();
+            this.compactStateHistory = compactStateHistory;
+            this.archivedStatesGz = archivedStatesGz != null ? archivedStatesGz : (compactStateHistory ? new ArrayList<>() : null);
+            this.stateTimesMs = stateTimesMs != null ? stateTimesMs : (compactStateHistory ? new ArrayList<>() : null);
+            this.latestState = initialLatestState;
         }
 
         boolean hasComputerPlayers() {
@@ -321,9 +340,97 @@ public final class DirectMatchHost {
             return true;
         }
 
+        void recordState(MachineState state) {
+            if (!compactStateHistory) {
+                match.appendState(state.getContents());
+                this.latestState = state;
+                return;
+            }
+            if (this.latestState != null) {
+                archivedStatesGz.add(gzipUtf8(renderStateAsSymbolList(this.latestState.getContents())));
+            }
+            this.latestState = state;
+            stateTimesMs.add(System.currentTimeMillis());
+        }
+
         MachineState currentState() {
+            if (latestState != null) {
+                return latestState;
+            }
             return machine.getMachineStateFromSentenceList(match.getMostRecentState());
         }
+
+        long lastMoveTimestampMs() {
+            if (compactStateHistory && !stateTimesMs.isEmpty()) {
+                return stateTimesMs.get(stateTimesMs.size() - 1);
+            }
+            var stateTimes = match.getStateTimeHistory();
+            if (stateTimes != null && !stateTimes.isEmpty() && stateTimes.get(stateTimes.size() - 1) != null) {
+                return stateTimes.get(stateTimes.size() - 1).getTime();
+            }
+            return createdAt.toEpochMilli();
+        }
+
+        String toMatchJson() {
+            if (!compactStateHistory) {
+                return match.toJSON();
+            }
+            try {
+                external.JSON.JSONObject obj = new external.JSON.JSONObject(match.toJSON());
+                external.JSON.JSONArray states = new external.JSON.JSONArray();
+                for (byte[] gz : archivedStatesGz) {
+                    states.put(gunzipUtf8(gz));
+                }
+                if (latestState != null) {
+                    states.put(renderStateAsSymbolList(latestState.getContents()));
+                }
+                obj.put("states", states);
+                external.JSON.JSONArray times = new external.JSON.JSONArray();
+                for (Long ms : stateTimesMs) {
+                    times.put(ms.longValue());
+                }
+                obj.put("stateTimes", times);
+                return obj.toString();
+            } catch (external.JSON.JSONException e) {
+                throw new IllegalStateException("Failed serializing compact match JSON", e);
+            }
+        }
+    }
+
+    private static String renderStateAsSymbolList(Set<GdlSentence> state) {
+        StringBuilder sb = new StringBuilder("( ");
+        for (GdlSentence sentence : state) {
+            String raw = sentence.toString();
+            if (raw.startsWith("( true ") && raw.endsWith(" )")) {
+                sb.append(raw.substring(6, raw.length() - 2).trim()).append(' ');
+            } else {
+                sb.append(raw.trim()).append(' ');
+            }
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
+    private static byte[] gzipUtf8(String value) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(256, value.length()));
+        try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+            gz.write(value.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed compressing match state", e);
+        }
+        return out.toByteArray();
+    }
+
+    private static String gunzipUtf8(byte[] compressed) {
+        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            return new String(gz.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed decompressing match state", e);
+        }
+    }
+
+    private boolean shouldPublishSse(String matchKey) {
+        return !config.isWorkerMode() || sseBroadcaster.subscriberCount("match:" + matchKey) > 0;
     }
 
     public DirectMatchHost(
@@ -457,10 +564,12 @@ public final class DirectMatchHost {
             while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
                 advanceLocked(active);
             }
-            snapshot = buildPublicSnapshotLocked(active);
+            snapshot = shouldPublishSse(matchKey) ? buildPublicSnapshotLocked(active) : null;
             alreadyTerminal = active.match.isCompleted() || active.aborted;
         }
-        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+        if (snapshot != null) {
+            sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+        }
 
         long deadlineMs = chunkBudget == null || chunkBudget.isZero() || chunkBudget.isNegative()
             ? Long.MAX_VALUE
@@ -540,10 +649,41 @@ public final class DirectMatchHost {
                 Game game = loader != null ? loader.apply(cp.gameMetaUrl()) : loadGameFromUrl(cp.gameMetaUrl());
                 gdlPoolLock.readLock().lock();
                 try {
-                    Match restored = new Match(cp.matchJson(), game, cp.spectatorAuthToken());
+                    boolean compact = config.isWorkerMode();
+                    List<byte[]> archivedStatesGz = null;
+                    List<Long> stateTimesMs = null;
+                    String matchJsonForRestore = cp.matchJson();
+                    if (compact) {
+                        archivedStatesGz = new ArrayList<>();
+                        stateTimesMs = new ArrayList<>();
+                        external.JSON.JSONObject cpObj = new external.JSON.JSONObject(cp.matchJson());
+                        external.JSON.JSONArray statesArr = cpObj.optJSONArray("states");
+                        external.JSON.JSONArray timesArr = cpObj.optJSONArray("stateTimes");
+                        if (timesArr != null) {
+                            for (int i = 0; i < timesArr.length(); i++) {
+                                stateTimesMs.add(timesArr.getLong(i));
+                            }
+                        }
+                        if (statesArr != null && statesArr.length() > 1) {
+                            for (int i = 0; i < statesArr.length() - 1; i++) {
+                                archivedStatesGz.add(gzipUtf8(statesArr.getString(i)));
+                            }
+                            external.JSON.JSONArray tailState = new external.JSON.JSONArray();
+                            tailState.put(statesArr.getString(statesArr.length() - 1));
+                            cpObj.put("states", tailState);
+                            if (timesArr != null && timesArr.length() > 0) {
+                                external.JSON.JSONArray tailTime = new external.JSON.JSONArray();
+                                tailTime.put(timesArr.getLong(timesArr.length() - 1));
+                                cpObj.put("stateTimes", tailTime);
+                            }
+                            matchJsonForRestore = cpObj.toString();
+                        }
+                    }
+                    Match restored = new Match(matchJsonForRestore, game, cp.spectatorAuthToken());
                     restored.enableScrambling();
                     StateMachine machine = new ProverStateMachine();
                     machine.initialize(game.getRules());
+                    MachineState restoredLatest = machine.getMachineStateFromSentenceList(restored.getMostRecentState());
                     active = new ActiveMatch(
                         cp.matchKey(),
                         cp.matchId(),
@@ -561,7 +701,11 @@ public final class DirectMatchHost {
                         cp.spectatorAuthToken(),
                         cp.continuationSeq(),
                         true,
-                        Instant.ofEpochMilli(cp.createdAtMs())
+                        Instant.ofEpochMilli(cp.createdAtMs()),
+                        compact,
+                        archivedStatesGz,
+                        stateTimesMs,
+                        restoredLatest
                     );
                     active.spectatorMatchKey = cp.spectatorMatchKey() == null ? "" : cp.spectatorMatchKey();
                     if (cp.legalMoveCounts() != null) {
@@ -765,7 +909,7 @@ public final class DirectMatchHost {
             StateMachine machine = new ProverStateMachine();
             machine.initialize(game.getRules());
             MachineState initialState = machine.getInitialState();
-            match.appendState(initialState.getContents());
+            boolean compact = config.isWorkerMode();
             match.appendErrors(new ArrayList<>(Collections.nCopies(roles.size(), "")));
             if (machine.isTerminal(initialState)) {
                 match.markCompleted(machine.getGoals(initialState));
@@ -784,8 +928,17 @@ public final class DirectMatchHost {
                 isHuman,
                 isRandom,
                 seatTokens,
-                new HashSet<>(claimedBusyPlayers)
+                new HashSet<>(claimedBusyPlayers),
+                null,
+                0,
+                false,
+                Instant.now(),
+                compact,
+                null,
+                null,
+                null
             );
+            active.recordState(initialState);
             fillAutomaticMovesLocked(active);
             activeMatches.put(matchKey, active);
             matchRegistered = true;
@@ -947,11 +1100,7 @@ public final class DirectMatchHost {
         summary.put("isCompleted", active.match.isCompleted());
         summary.put("isAborted", active.aborted);
         summary.put("createdAt", active.createdAt.toString());
-        var stateTimes = active.match.getStateTimeHistory();
-        long lastMoveAt = (stateTimes != null && !stateTimes.isEmpty() && stateTimes.get(stateTimes.size() - 1) != null)
-            ? stateTimes.get(stateTimes.size() - 1).getTime()
-            : active.createdAt.toEpochMilli();
-        summary.put("lastMoveAt", lastMoveAt);
+        summary.put("lastMoveAt", active.lastMoveTimestampMs());
         summary.put("spectatorMatchKey", active.spectatorMatchKey);
         ArrayNode players = summary.putArray("playerNames");
         active.playerNames.forEach(players::add);
@@ -1219,6 +1368,7 @@ public final class DirectMatchHost {
                 }
 
                 ObjectNode snapshot = null;
+                boolean stateUpdated = false;
                 boolean completed = false;
                 boolean abortedNow = false;
                 synchronized (active) {
@@ -1231,14 +1381,16 @@ public final class DirectMatchHost {
                         while (!active.handedOff && !active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
                             advanceLocked(active);
                         }
-                        snapshot = buildPublicSnapshotLocked(active);
+                        stateUpdated = true;
+                        snapshot = shouldPublishSse(active.matchKey) ? buildPublicSnapshotLocked(active) : null;
                         completed = active.match.isCompleted();
                         abortedNow = active.aborted;
                         if (completed || abortedNow) {
                             active.advancing = false;
                         }
                     } else if (active.aborted) {
-                        snapshot = buildPublicSnapshotLocked(active);
+                        stateUpdated = true;
+                        snapshot = shouldPublishSse(active.matchKey) ? buildPublicSnapshotLocked(active) : null;
                         abortedNow = true;
                         active.advancing = false;
                     } else {
@@ -1247,8 +1399,10 @@ public final class DirectMatchHost {
                         break;
                     }
                 }
-                if (snapshot != null) {
-                    sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+                if (stateUpdated) {
+                    if (snapshot != null) {
+                        sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+                    }
                     if (completed || abortedNow) {
                         publishNow(active);
                         if (completed) {
@@ -1308,7 +1462,7 @@ public final class DirectMatchHost {
                 nextSeq,
                 active.matchId,
                 active.gameMetaUrl,
-                active.match.toJSON(),
+                active.toMatchJson(),
                 List.copyOf(active.roleNames),
                 List.copyOf(active.playerNames),
                 new ArrayList<>(active.playerUrls),
@@ -1348,9 +1502,11 @@ public final class DirectMatchHost {
                     active.aborted = true;
                     active.match.markAborted();
                 }
-                snapshot = buildPublicSnapshotLocked(active);
+                snapshot = shouldPublishSse(active.matchKey) ? buildPublicSnapshotLocked(active) : null;
             }
-            sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+            if (snapshot != null) {
+                sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+            }
             publishNow(active);
             if (active.hasComputerPlayers()) {
                 sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
@@ -1479,7 +1635,7 @@ public final class DirectMatchHost {
                 active.pendingErrors[i] = null;
             }
             MachineState nextState = active.machine.getNextState(active.currentState(), moves);
-            active.match.appendState(nextState.getContents());
+            active.recordState(nextState);
             active.match.appendMoves2(moves);
             active.match.appendErrors(errors);
             active.lastActivityAtMs = System.currentTimeMillis();
@@ -1630,7 +1786,7 @@ public final class DirectMatchHost {
                     if (active.finalPublished) {
                         return;
                     }
-                    payload = active.match.toJSON();
+                    payload = active.toMatchJson();
                     payloadTerminal = active.match.isCompleted() || active.aborted;
                 }
                 var keyPairOpt = keyProvider.getKeyPair();
@@ -1661,7 +1817,7 @@ public final class DirectMatchHost {
                             active.finalPublished = true;
                         }
                         active.lastPublishedError = "";
-                        if (keyChanged || finalChanged) {
+                        if ((keyChanged || finalChanged) && shouldPublishSse(active.matchKey)) {
                             updated = buildPublicSnapshotLocked(active);
                         }
                     }
@@ -1669,7 +1825,7 @@ public final class DirectMatchHost {
                     String err = "HTTP " + resp.statusCode();
                     synchronized (active) {
                         active.lastPublishedError = err;
-                        if (payloadTerminal) {
+                        if (payloadTerminal && shouldPublishSse(active.matchKey)) {
                             updated = buildPublicSnapshotLocked(active);
                         }
                     }
@@ -1687,7 +1843,7 @@ public final class DirectMatchHost {
                 ObjectNode updated = null;
                 synchronized (active) {
                     active.lastPublishedError = e.getClass().getSimpleName();
-                    if (active.match.isCompleted() || active.aborted) {
+                    if ((active.match.isCompleted() || active.aborted) && shouldPublishSse(active.matchKey)) {
                         updated = buildPublicSnapshotLocked(active);
                     }
                 }
@@ -1917,10 +2073,12 @@ public final class DirectMatchHost {
                 idleSeconds = Math.max(0L, (System.currentTimeMillis() - active.lastActivityAtMs) / 1000L);
                 active.aborted = true;
                 active.match.markAborted();
-                snapshot = buildPublicSnapshotLocked(active);
+                snapshot = shouldPublishSse(active.matchKey) ? buildPublicSnapshotLocked(active) : null;
             }
             LOG.info("Auto-aborting idle match {} after {}s of inactivity", active.matchId, idleSeconds);
-            sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+            if (snapshot != null) {
+                sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+            }
             if (active.hasComputerPlayers()) {
                 sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
             }
@@ -1973,9 +2131,11 @@ public final class DirectMatchHost {
                     }
                     active.aborted = true;
                     active.match.markAborted();
-                    snapshot = buildPublicSnapshotLocked(active);
+                    snapshot = shouldPublishSse(active.matchKey) ? buildPublicSnapshotLocked(active) : null;
                 }
-                sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+                if (snapshot != null) {
+                    sseBroadcaster.publish("match:" + active.matchKey, "update", snapshot.toString());
+                }
                 if (active.hasComputerPlayers()) {
                     sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId));
                 }

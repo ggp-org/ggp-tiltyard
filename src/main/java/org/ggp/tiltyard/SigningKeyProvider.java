@@ -3,8 +3,6 @@ package org.ggp.tiltyard;
 import com.google.cloud.datastore.Datastore;
 import com.google.cloud.datastore.Entity;
 import com.google.cloud.datastore.Key;
-import com.google.cloud.secretmanager.v1.AccessSecretVersionResponse;
-import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 import org.ggp.base.util.crypto.BaseCryptography.EncodedKeyPair;
@@ -92,10 +90,16 @@ public final class SigningKeyProvider {
         if (secretName == null || secretName.isBlank()) {
             return Optional.empty();
         }
-        try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
-            AccessSecretVersionResponse response = client.accessSecretVersion(secretName);
-            String json = response.getPayload().getData().toStringUtf8();
-            return Optional.of(new EncodedKeyPair(json));
+        try {
+            Optional<String> jsonOpt = SecretManagerRestClient.getDefault().accessSecretVersion(secretName);
+            if (jsonOpt.isEmpty() || jsonOpt.get().isBlank()) {
+                return Optional.empty();
+            }
+            return Optional.of(new EncodedKeyPair(jsonOpt.get()));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("Secret Manager key lookup interrupted");
+            return Optional.empty();
         } catch (Exception e) {
             LOG.warn("Secret Manager key lookup failed: {}", e.getClass().getSimpleName());
             return Optional.empty();

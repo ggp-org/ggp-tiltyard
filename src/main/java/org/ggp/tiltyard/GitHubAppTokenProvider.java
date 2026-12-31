@@ -4,8 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.google.cloud.secretmanager.v1.AccessSecretVersionResponse;
-import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -385,10 +383,15 @@ public final class GitHubAppTokenProvider implements BugReportService.GitHubToke
         if (secretName == null || secretName.isBlank()) {
             return Optional.empty();
         }
-        try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
-            AccessSecretVersionResponse response = client.accessSecretVersion(secretName.trim());
-            String raw = response.getPayload().getData().toStringUtf8().trim();
-            return raw.isEmpty() ? Optional.empty() : Optional.of(raw);
+        try {
+            return SecretManagerRestClient.getDefault()
+                .accessSecretVersion(secretName.trim())
+                .map(String::trim)
+                .filter(s -> !s.isEmpty());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.info("GitHub bug-report credential secret lookup interrupted");
+            return Optional.empty();
         } catch (Exception e) {
             LOG.info("GitHub bug-report credential secret unavailable ({})", e.getClass().getSimpleName());
             return Optional.empty();

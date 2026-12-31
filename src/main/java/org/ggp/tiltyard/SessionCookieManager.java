@@ -3,8 +3,6 @@ package org.ggp.tiltyard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.google.cloud.secretmanager.v1.AccessSecretVersionResponse;
-import com.google.cloud.secretmanager.v1.SecretManagerServiceClient;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -305,14 +303,18 @@ public final class SessionCookieManager {
     }
 
     private byte[] loadFromSecretManager() {
-        try (SecretManagerServiceClient client = SecretManagerServiceClient.create()) {
-            AccessSecretVersionResponse response = client.accessSecretVersion(sessionSecretName);
-            String raw = response.getPayload().getData().toStringUtf8().trim();
+        try {
+            Optional<String> rawOpt = SecretManagerRestClient.getDefault().accessSecretVersion(sessionSecretName);
+            String raw = rawOpt.orElse("").trim();
             if (raw.isEmpty()) {
                 LOG.warn("Session secret {} is empty.", sessionSecretName);
                 return null;
             }
             return raw.getBytes(StandardCharsets.UTF_8);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("Session secret lookup interrupted");
+            return null;
         } catch (Exception e) {
             LOG.warn("Session secret lookup failed: {}", e.getClass().getSimpleName());
             return null;
