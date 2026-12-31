@@ -241,6 +241,7 @@ public final class TiltyardScheduler {
         if (outcome == null || outcome.totalSteps() <= 0) {
             return;
         }
+        boolean isScheduledContinuous = REGULAR_TOURNAMENT_NAME.equals(outcome.tournamentName());
         long now = System.currentTimeMillis();
         for (int i = 0; i < outcome.playerNames().size(); i++) {
             if (!outcome.isComputerSeat().get(i)) {
@@ -255,9 +256,11 @@ public final class TiltyardScheduler {
             int legalMoves = outcome.legalMoveCounts().get(i);
             boolean healthyParticipation = legalMoves >= (outcome.totalSteps() + 1) / 2;
             if (healthyParticipation) {
-                PlayerRecord updated = p.withMatchStrikeResult(0, 0, p.enabled(), now);
+                PlayerRecord updated = isScheduledContinuous
+                    ? p.withMatchStrikeResult(0, 0, p.enabled(), now)
+                    : p.withMatchStrikeResult(p.strikes(), p.pingStrikes(), p.enabled(), now);
                 store.savePlayer(updated);
-            } else if (outcome.completed()) {
+            } else if (outcome.completed() && isScheduledContinuous) {
                 int nextStrikes = p.strikes() + 1;
                 boolean nextEnabled = p.enabled() && nextStrikes < PlayerRecord.STRIKES_BEFORE_DISABLING;
                 if (!nextEnabled && p.enabled()) {

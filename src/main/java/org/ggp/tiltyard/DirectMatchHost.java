@@ -118,6 +118,12 @@ public final class DirectMatchHost {
 
     public record MoveResult(int statusCode, String message, ObjectNode snapshot) {}
 
+    public static final class CapacityExceededException extends IllegalStateException {
+        public CapacityExceededException(String message) {
+            super(message);
+        }
+    }
+
     public record MatchOutcome(
         String matchKey,
         String matchId,
@@ -128,8 +134,25 @@ public final class DirectMatchHost {
         List<String> playerNames,
         List<Boolean> isComputerSeat,
         List<Integer> legalMoveCounts,
-        int totalSteps
-    ) {}
+        int totalSteps,
+        String tournamentName
+    ) {
+        public MatchOutcome(
+            String matchKey,
+            String matchId,
+            String gameMetaUrl,
+            String spectatorMatchKey,
+            boolean completed,
+            boolean aborted,
+            List<String> playerNames,
+            List<Boolean> isComputerSeat,
+            List<Integer> legalMoveCounts,
+            int totalSteps
+        ) {
+            this(matchKey, matchId, gameMetaUrl, spectatorMatchKey, completed, aborted,
+                playerNames, isComputerSeat, legalMoveCounts, totalSteps, "");
+        }
+    }
 
     static final class ActiveMatch {
         final String matchKey;
@@ -151,6 +174,7 @@ public final class DirectMatchHost {
         final int[] legalMoveCounts;
         final Instant createdAt;
         final CompletableFuture<MatchOutcome> finishedFuture = new CompletableFuture<>();
+        final java.util.concurrent.atomic.AtomicBoolean terminalMessageSent = new java.util.concurrent.atomic.AtomicBoolean(false);
         boolean started;
         boolean aborted;
         boolean advancing;
@@ -247,15 +271,22 @@ public final class DirectMatchHost {
         this.completionListener = completionListener;
     }
 
+    private final java.util.concurrent.atomic.AtomicInteger gamesLoading = new java.util.concurrent.atomic.AtomicInteger(0);
+
     public StartMatchResult startMatch(StartMatchRequest req, List<PlayerRecord> registeredPlayers) throws Exception {
         reapIdleAndExpiredMatches();
         if (activeMatches.size() >= MAX_ACTIVE_MATCHES) {
-            throw new IllegalStateException("Server match capacity reached; please try again shortly.");
+            throw new CapacityExceededException("Server match capacity reached; please try again shortly.");
         }
 
         String normalizedGameUrl = validateAndNormalizeGameUrl(req.gameUrl());
-        Game game = loadGameFromUrl(normalizedGameUrl);
-        return startMatchWithGame(req, normalizedGameUrl, game, registeredPlayers);
+        gamesLoading.incrementAndGet();
+        try {
+            Game game = loadGameFromUrl(normalizedGameUrl);
+            return startMatchWithGame(req, normalizedGameUrl, game, registeredPlayers);
+        } finally {
+            gamesLoading.decrementAndGet();
+        }
     }
 
     ActiveMatch getActiveMatchForTest(String matchKey) {
@@ -270,6 +301,7 @@ public final class DirectMatchHost {
     ) throws Exception {
         ActiveMatch active;
         Map<Integer, String> seatTokens = new HashMap<>();
+        Set<String> busyNow = busyPlayerNames();
         gdlPoolLock.readLock().lock();
         try {
             List<Role> roles = Role.computeRoles(game.getRules());
@@ -310,6 +342,9 @@ public final class DirectMatchHost {
                     if (p == null || p.url().isBlank()) {
                         throw new IllegalArgumentException("Unknown or unconfigured Tiltyard player: " + name);
                     }
+                    if (!"tiltyard_continuous".equals(req.tournamentName()) && busyNow.contains(p.name())) {
+                        throw new CapacityExceededException("Player is currently busy in another match: " + p.name());
+                    }
                     String normalizedUrl = validateAndNormalizeBotUrl(p.url());
                     playerNames.add(p.name());
                     playerUrls.add(normalizedUrl);
@@ -327,7 +362,7 @@ public final class DirectMatchHost {
             int startClock = clamp(req.startClock(), MIN_CLOCK_SECONDS, MAX_START_CLOCK_SECONDS);
             int playClock = clamp(req.playClock(), MIN_CLOCK_SECONDS, MAX_PLAY_CLOCK_SECONDS);
             String gameSlug = extractGameSlug(normalizedGameUrl);
-            String matchId = "tiltyard." + gameSlug + "." + System.currentTimeMillis();
+            String matchId = "tiltyard." + gameSlug + "." + System.currentTimeMillis() + "." + CryptoTokens.generateToken(16).substring(0, 8);
             String matchKey = CryptoTokens.generateToken(16);
 
             Match match = new Match(
@@ -483,19 +518,23 @@ public final class DirectMatchHost {
             return new MoveResult(403, "Valid seat token or admin claim required to abort match.", null);
         }
         ObjectNode snapshot;
+        boolean transitionedAborted = false;
         synchronized (active) {
             if (!active.match.isCompleted() && !active.aborted) {
                 active.aborted = true;
                 active.match.markAborted();
+                transitionedAborted = true;
             }
             snapshot = buildPublicSnapshotLocked(active);
         }
-        sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
-        publishAsync(active, true);
-        if (active.hasComputerPlayers()) {
-            executor.submit(() -> sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId)));
+        if (transitionedAborted) {
+            sseBroadcaster.publish("match:" + matchKey, "update", snapshot.toString());
+            publishAsync(active, true);
+            if (active.hasComputerPlayers()) {
+                executor.submit(() -> sendTerminalBotMessage(active, RequestBuilder.getAbortRequest(active.matchId)));
+            }
         }
-        return new MoveResult(200, "aborted", snapshot);
+        return new MoveResult(200, transitionedAborted ? "aborted" : "already_ended", snapshot);
     }
 
     public Optional<ObjectNode> getMatchSnapshot(String matchKey) {
@@ -910,6 +949,9 @@ public final class DirectMatchHost {
     }
 
     private void sendTerminalBotMessage(ActiveMatch active, String body) {
+        if (!active.terminalMessageSent.compareAndSet(false, true)) {
+            return;
+        }
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         for (String url : active.playerUrls) {
             if (url == null || url.isBlank()) {
@@ -1208,7 +1250,8 @@ public final class DirectMatchHost {
             List.copyOf(active.playerNames),
             List.copyOf(computerSeats),
             List.copyOf(legals),
-            active.match.getMoveHistory().size()
+            active.match.getMoveHistory().size(),
+            active.match.getTournamentNameFromHost()
         );
     }
 
@@ -1413,7 +1456,7 @@ public final class DirectMatchHost {
     }
 
     private void maybeDrainGdlPool() {
-        if (!activeMatches.isEmpty()) {
+        if (!activeMatches.isEmpty() || gamesLoading.get() > 0) {
             return;
         }
         if (completedSinceDrain.incrementAndGet() < MATCHES_BETWEEN_POOL_DRAINS) {
@@ -1421,7 +1464,7 @@ public final class DirectMatchHost {
         }
         if (gdlPoolLock.writeLock().tryLock()) {
             try {
-                if (activeMatches.isEmpty()) {
+                if (activeMatches.isEmpty() && gamesLoading.get() == 0) {
                     GdlPool.drainPool();
                     completedSinceDrain.set(0);
                     LOG.info("Drained GdlPool while no matches are active.");

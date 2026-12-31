@@ -1295,7 +1295,7 @@ public final class TiltyardServer {
         } catch (IllegalArgumentException | SsrfSafeHttpClient.SsrfBlockedException e) {
             ctx.status(400).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
-        } catch (IllegalStateException e) {
+        } catch (DirectMatchHost.CapacityExceededException e) {
             ctx.status(429).contentType("application/json; charset=utf-8")
                 .result("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
         } catch (Exception e) {
