@@ -138,6 +138,7 @@ public final class DirectMatchHost {
     private final AtomicInteger completedSinceDrain = new AtomicInteger();
     private volatile Consumer<MatchOutcome> completionListener;
     private volatile MatchTaskDispatcher taskDispatcher;
+    private volatile boolean shuttingDown;
 
     public record StartMatchRequest(
         String gameUrl,
@@ -1130,6 +1131,11 @@ public final class DirectMatchHost {
                 List<Integer> waitingBots = new ArrayList<>();
                 boolean shouldHandOff = false;
                 synchronized (active) {
+                    if (active.handedOff) {
+                        active.advancing = false;
+                        finalStatus = ChunkStatus.HANDED_OFF;
+                        break;
+                    }
                     if (active.aborted || active.match.isCompleted()) {
                         active.advancing = false;
                         finalStatus = active.aborted ? ChunkStatus.ABORTED : ChunkStatus.COMPLETED;
@@ -1146,10 +1152,9 @@ public final class DirectMatchHost {
                         finalStatus = ChunkStatus.IDLE_WAITING;
                         break;
                     }
-                    if (chunkDeadlineMs != Long.MAX_VALUE
-                        && System.currentTimeMillis() >= chunkDeadlineMs
-                        && taskDispatcher != null
-                        && busyStore != null) {
+                    if ((shuttingDown || (chunkDeadlineMs != Long.MAX_VALUE && System.currentTimeMillis() >= chunkDeadlineMs))
+                        && busyStore != null
+                        && taskDispatcher != null) {
                         shouldHandOff = true;
                     }
                     lastMoves = step == 0 ? null : toMoveList(active, active.match.getMoveHistory().get(step - 1));
@@ -1183,7 +1188,7 @@ public final class DirectMatchHost {
                     String chosenMove = resp.chosenMove();
                     String error = resp.error();
                     synchronized (active) {
-                        if (active.aborted || active.match.isCompleted() || step != active.match.getMoveHistory().size()) {
+                        if (active.handedOff || active.aborted || active.match.isCompleted() || step != active.match.getMoveHistory().size()) {
                             break;
                         }
                         if (chosenMove == null) {
@@ -1208,8 +1213,13 @@ public final class DirectMatchHost {
                 boolean completed = false;
                 boolean abortedNow = false;
                 synchronized (active) {
+                    if (active.handedOff) {
+                        active.advancing = false;
+                        finalStatus = ChunkStatus.HANDED_OFF;
+                        break;
+                    }
                     if (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
-                        while (!active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
+                        while (!active.handedOff && !active.aborted && !active.match.isCompleted() && active.allMovesReady()) {
                             advanceLocked(active);
                         }
                         snapshot = buildPublicSnapshotLocked(active);
@@ -1269,6 +1279,10 @@ public final class DirectMatchHost {
         int nextSeq;
         MatchCheckpoint checkpoint;
         synchronized (active) {
+            if (active.handedOff) {
+                active.advancing = false;
+                return ChunkStatus.HANDED_OFF;
+            }
             if (active.aborted || active.match.isCompleted()) {
                 active.advancing = false;
                 return active.aborted ? ChunkStatus.ABORTED : ChunkStatus.COMPLETED;
@@ -1908,25 +1922,43 @@ public final class DirectMatchHost {
     }
 
     public void shutdownGracefully(Duration timeout) {
+        shuttingDown = true;
         reaper.shutdownNow();
-        List<ActiveMatch> toAbort = new ArrayList<>();
+        boolean canHandoff = config.isWorkerMode() && busyStore != null && taskDispatcher != null;
+        List<ActiveMatch> toShutdown = new ArrayList<>();
         for (ActiveMatch active : activeMatches.values()) {
             synchronized (active) {
-                if (!active.match.isCompleted() && !active.aborted) {
-                    toAbort.add(active);
+                if (!active.match.isCompleted() && !active.aborted && !active.handedOff) {
+                    toShutdown.add(active);
                 }
             }
         }
-        if (toAbort.isEmpty()) {
+        if (toShutdown.isEmpty()) {
             return;
         }
-        LOG.info("Graceful shutdown: aborting {} active match(es)", toAbort.size());
-        List<CompletableFuture<Void>> futures = new ArrayList<>(toAbort.size());
-        for (ActiveMatch active : toAbort) {
+        LOG.info(
+            "Graceful shutdown: handling {} active match(es) (checkpointHandoff={})",
+            toShutdown.size(),
+            canHandoff
+        );
+        List<CompletableFuture<Void>> futures = new ArrayList<>(toShutdown.size());
+        for (ActiveMatch active : toShutdown) {
             futures.add(CompletableFuture.runAsync(() -> {
+                boolean handoffThis;
+                synchronized (active) {
+                    if (active.match.isCompleted() || active.aborted || active.handedOff) {
+                        return;
+                    }
+                    handoffThis = canHandoff && active.started;
+                }
+                if (handoffThis) {
+                    ChunkStatus status = handoffMatchChunk(active);
+                    LOG.info("Shutdown checkpoint handoff for {} finished with status={}", active.matchId, status);
+                    return;
+                }
                 ObjectNode snapshot;
                 synchronized (active) {
-                    if (active.match.isCompleted() || active.aborted) {
+                    if (active.match.isCompleted() || active.aborted || active.handedOff) {
                         return;
                     }
                     active.aborted = true;
@@ -1952,9 +1984,15 @@ public final class DirectMatchHost {
         } finally {
             TiltyardStore distStore = this.busyStore;
             if (distStore != null) {
-                for (ActiveMatch active : toAbort) {
-                    for (String name : active.registeredBusyPlayers) {
-                        distStore.clearPlayerBusy(name, active.matchKey);
+                for (ActiveMatch active : toShutdown) {
+                    boolean handedOff;
+                    synchronized (active) {
+                        handedOff = active.handedOff;
+                    }
+                    if (!handedOff) {
+                        for (String name : active.registeredBusyPlayers) {
+                            distStore.clearPlayerBusy(name, active.matchKey);
+                        }
                     }
                 }
             }

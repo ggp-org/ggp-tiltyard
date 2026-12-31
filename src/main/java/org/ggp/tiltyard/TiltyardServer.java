@@ -2017,8 +2017,13 @@ public final class TiltyardServer {
             config.midMatchPublishIntervalMs());
         Javalin app = server.createApp();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            LOG.info("Received shutdown signal; aborting active matches cleanly...");
-            matchHost.shutdownGracefully(Duration.ofSeconds(6));
+            Duration shutdownTimeout = config.isWorkerMode() ? Duration.ofMillis(1800) : Duration.ofSeconds(6);
+            if (config.isWorkerMode()) {
+                LOG.info("Received shutdown signal; checkpointing active matches for continuation...");
+            } else {
+                LOG.info("Received shutdown signal; aborting active matches cleanly...");
+            }
+            matchHost.shutdownGracefully(shutdownTimeout);
             try {
                 app.stop();
             } catch (Exception ignored) {

@@ -662,4 +662,74 @@ class TiltyardWorkerTest {
             app.stop();
         }
     }
+
+    @Test
+    void workerShutdownCheckpointsAndContinuesInsteadOfAborting() throws Exception {
+        List<String> terminalMsgs = new CopyOnWriteArrayList<>();
+        AtomicInteger playCount = new AtomicInteger();
+        List<Map<String, String>> publishes = new CopyOnWriteArrayList<>();
+        HttpServer bot = startScrambledBot(120, terminalMsgs, playCount);
+        HttpServer matches = startMockMatchesServer(publishes);
+        try {
+            String botUrl = "http://127.0.0.1:" + bot.getAddress().getPort() + "/";
+            String matchesUrl = "http://127.0.0.1:" + matches.getAddress().getPort() + "/";
+            WorkerMemoryStore sharedStore = new WorkerMemoryStore(false);
+            PlayerRecord p1 = player("HeroBot", botUrl, true);
+            sharedStore.savePlayer(p1);
+            sharedStore.tryMarkPlayerBusy("HeroBot", "shutdown-key-1", System.currentTimeMillis(), 60_000L);
+
+            TiltyardConfig cfg = workerConfig(matchesUrl, 3, 0L);
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(1024 * 1024);
+
+            DirectMatchHost host1 = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), client, new SseBroadcaster(), Duration.ZERO);
+            host1.setBusyStore(sharedStore);
+            RecordingDispatcher d1 = new RecordingDispatcher();
+            host1.setTaskDispatcher(d1);
+            host1.setGameLoaderForTest(url -> Game.createEphemeralGame(Game.preprocessRulesheet(SIX_STEP_GAME)));
+
+            MatchTaskDispatcher.MatchRunTask task = new MatchTaskDispatcher.MatchRunTask(
+                "shutdown-key-1", GAME_URL, List.of("tiltyard://HeroBot"), -1, 5, 5, "tiltyard_continuous"
+            );
+            java.util.concurrent.atomic.AtomicReference<Throwable> chunkError = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread chunkThread = new Thread(() -> {
+                try {
+                    host1.runScheduledMatchChunk(task, List.of(p1), Duration.ofSeconds(30));
+                } catch (Throwable t) {
+                    chunkError.set(t);
+                }
+            });
+            chunkThread.start();
+
+            // Wait until START succeeded and at least one PLAY request is in flight
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (playCount.get() < 1 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20);
+            }
+            assertTrue(playCount.get() >= 1, "Expected match to have started and sent PLAY");
+
+            // Trigger worker graceful shutdown -> must checkpoint & enqueue continuation, NOT abort or clear busy marker
+            host1.shutdownGracefully(Duration.ofSeconds(2));
+            chunkThread.join(5_000L);
+            assertEquals(null, chunkError.get(), "chunkThread must exit cleanly on shutdown");
+
+            assertFalse(d1.continuations.isEmpty(), "Shutdown must enqueue a continuation task");
+            MatchCheckpoint cp = sharedStore.getMatchCheckpoint("shutdown-key-1").orElseThrow();
+            assertTrue(sharedStore.listBusyPlayerNames(System.currentTimeMillis()).contains("HeroBot"), "Busy marker must stay held for resumed worker");
+            assertTrue(terminalMsgs.stream().noneMatch(m -> m.toLowerCase().contains("abort")), "Must not send ABORT to bot on checkpointed shutdown");
+
+            // Resume on a brand-new worker instance sharing only Datastore
+            DirectMatchHost host2 = new DirectMatchHost(cfg, SigningKeyProvider.forTests(null), client, new SseBroadcaster(), Duration.ZERO);
+            host2.setBusyStore(sharedStore);
+            RecordingDispatcher d2 = new RecordingDispatcher();
+            host2.setTaskDispatcher(d2);
+            host2.setGameLoaderForTest(url -> Game.createEphemeralGame(Game.preprocessRulesheet(SIX_STEP_GAME)));
+
+            DirectMatchHost.ChunkRunResult resumed = host2.continueScheduledMatchChunk("shutdown-key-1", cp.continuationSeq(), Duration.ofSeconds(15));
+            assertEquals("completed", resumed.status());
+            assertTrue(terminalMsgs.stream().anyMatch(m -> m.toLowerCase().contains("stop")), "Resumed match must send STOP on completion");
+        } finally {
+            bot.stop(0);
+            matches.stop(0);
+        }
+    }
 }
